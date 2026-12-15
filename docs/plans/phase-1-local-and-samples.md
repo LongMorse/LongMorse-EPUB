@@ -56,6 +56,9 @@
    - **Stage 1 (`docker.io/library/node:26-alpine` as `web-builder`):** `COPY package.json package-lock.json tsconfig.json ./`, `RUN npm ci`, `COPY web ./web`, `RUN npm run build:worker` -> `/src/web/dist/worker.js`.
    - **Stage 2 (`docker.io/library/golang:1.27-alpine` as `go-builder`):** Copy `go.mod`, `samples/`, `cmd/`, `internal/`, `web/embed.go`, and `--from=web-builder /src/web/dist/worker.js ./web/dist/worker.js`; build `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/longmorse-epub ./cmd/longmorse-epub`.
    - **Stage 3 (`FROM scratch`):** Copy `/out/longmorse-epub` -> `/usr/local/bin/longmorse-epub`, `ENV PATH="/usr/local/bin:/usr/bin:/bin"`, `ENV EPUB_LISTEN_ADDR=":8083"`, `ENV EPUB_ENABLE_FEEDS="false"`, `USER 65532:65532`, `EXPOSE 8083`, `ENTRYPOINT ["/usr/local/bin/longmorse-epub"]`.
+6. **Compose Deployment Starter (`deploy/`):**
+   - `deploy/podman-compose.yml`: Starter rootless Podman Compose stack running `longmorse-core` + zero-egress `longmorse-epub` (`internal: true` `longmorse_internal` only, `EPUB_ENABLE_FEEDS: "false"`, matching `LongMorse/deploy/podman-compose.yml` volumes and allowlist conventions).
+   - `deploy/examples/plugins.json`: Starter `plugins.json` registering `id: "epub"` at `http://longmorse-epub:8083` (`visibility: "public"`).
 
 --------------------------------------------------------------------------------
 

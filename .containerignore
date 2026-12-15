@@ -1,0 +1,10 @@
+.git
+node_modules
+web/node_modules
+dist-test
+web/dist
+docs/ephemeral
+deploy
+cache
+*.out
+longmorse-epub

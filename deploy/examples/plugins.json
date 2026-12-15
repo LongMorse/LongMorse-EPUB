@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "plugins": [
+    {
+      "id": "epub",
+      "endpoint": "http://longmorse-epub:8083",
+      "visibility": "public",
+      "enabled": true
+    }
+  ]
+}

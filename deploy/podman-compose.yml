@@ -1,0 +1,56 @@
+# Starter Podman Compose stack wiring `longmorse-core` with `longmorse-epub`
+# on an isolated `longmorse_internal` network (zero outbound internet egress).
+#
+# Standalone test usage (from an external runtime directory, e.g. ../longmorse-epub-deploy):
+#   mkdir -p data config
+#   cp ../LongMorse-EPUB/deploy/podman-compose.yml ./podman-compose.yml
+#   cp ../LongMorse-EPUB/deploy/examples/plugins.json ./config/plugins.json
+#   # For local http://127.0.0.1:8080 testing without TLS, uncomment LONGMORSE_INSECURE_DEV_COOKIES below.
+#   podman compose up -d
+#
+# Merging into an existing LongMorse compose stack:
+#   Add the `longmorse-epub` service below and append `,http://longmorse-epub:8083`
+#   to `LONGMORSE_PLUGIN_URL_ALLOWLIST` + the `"epub"` entry in your `config/plugins.json`.
+
+services:
+  longmorse-core:
+    # Build locally from ../LongMorse:
+    #   podman build -t localhost/longmorse-core:local -f deploy/Containerfile.core .
+    image: ${LONGMORSE_IMAGE:-localhost/longmorse-core:local}
+    container_name: longmorse-core
+    restart: unless-stopped
+    ports:
+      # Bind only to loopback (place behind a TLS reverse proxy in production).
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # Rootless Podman (+ SELinux): ":U" remaps UID/GID 65532:65532 and ":Z" relabels cleanly.
+      # Rootful Docker: replace with "./data:/data:rw" & "./config:/config:ro" (chown 65532:65532 ./data).
+      - ./data:/data:rw,U,Z
+      - ./config:/config:ro,Z
+    environment:
+      LONGMORSE_LISTEN_ADDR: ":8080"
+      LONGMORSE_DB_PATH: "/data/longmorse.db"
+      LONGMORSE_PLUGINS_FILE: "/config/plugins.json"
+      LONGMORSE_PLUGIN_URL_ALLOWLIST: "http://longmorse-epub:8083"
+      LONGMORSE_TRUSTED_PROXIES: "127.0.0.1/32,10.89.0.0/16,172.16.0.0/12"
+      # Uncomment ONLY for local http://127.0.0.1:8080 testing without TLS:
+      # LONGMORSE_INSECURE_DEV_COOKIES: "true"
+    networks:
+      - default
+      - longmorse_internal
+
+  longmorse-epub:
+    # Build locally from LongMorse-EPUB with `make container` (or set LONGMORSE_EPUB_IMAGE).
+    image: ${LONGMORSE_EPUB_IMAGE:-localhost/longmorse-epub:local}
+    container_name: longmorse-epub
+    restart: unless-stopped
+    environment:
+      EPUB_LISTEN_ADDR: ":8083"
+      EPUB_ENABLE_FEEDS: "false"
+    networks:
+      - longmorse_internal
+
+networks:
+  default: {}
+  longmorse_internal:
+    internal: true

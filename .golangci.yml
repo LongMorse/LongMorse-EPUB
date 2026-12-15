@@ -1,0 +1,37 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gocognit
+    - nestif
+    - nolintlint
+    - rowserrcheck
+    - sqlclosecheck
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    gocognit:
+      min-complexity: 15
+    nestif:
+      min-complexity: 4
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gocognit
+          - nestif
+
+formatters:
+  enable:
+    - gofmt
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
