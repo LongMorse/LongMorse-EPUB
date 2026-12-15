@@ -1,0 +1,9 @@
+/longmorse-epub
+*.out
+.DS_Store
+/cache/
+/node_modules/
+/web/node_modules/
+/web/dist/
+docs/ephemeral/*
+!docs/ephemeral/.gitkeep
