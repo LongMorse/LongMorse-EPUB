@@ -143,7 +143,7 @@ Once Phase 1 works end-to-end against `samples/` and initial `testdata/epubs/` f
 {
   "apiVersion": 1,
   "id": "epub",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "displayName": "EPUB Books",
   "minCoreDocumentSchemaVersion": 1,
   "maxCoreDocumentSchemaVersion": 1,
@@ -162,7 +162,7 @@ Once Phase 1 works end-to-end against `samples/` and initial `testdata/epubs/` f
   }
 }
 ```
-*(In Phase 1, `version` was `"0.1.0"` and `capabilities.search` was `false`. In Phase 2, `version` bumps to `"0.2.0"`—used in outbound `User-Agent: LongMorse-EPUB/0.2.0 (+https://github.com/LongMorse/LongMorse-EPUB)`—and `capabilities.search` becomes `true`, searching embedded samples locally regardless of `EPUB_ENABLE_FEEDS`, and querying live Gutenberg search + cached generic feeds when `EPUB_ENABLE_FEEDS=true`.)*
+*(In Phase 1, `capabilities.search` was `false`. In Phase 2, `version` remains `"0.1.0"`—used in outbound `User-Agent: LongMorse-EPUB/0.1.0 (+https://github.com/LongMorse/LongMorse-EPUB)`—while `capabilities.search` becomes `true`, searching embedded samples locally regardless of `EPUB_ENABLE_FEEDS`, and querying live Gutenberg search + cached generic feeds when `EPUB_ENABLE_FEEDS=true`.)*
 
 ### 2. `GET /v1/browse?node={id}&cursor={c}` & `GET /v1/search?q={query}&cursor={c}`
 *   **Phase 1 (`samples/`):**
@@ -254,7 +254,7 @@ Phase 2 never fetches arbitrary user-supplied URLs. Operators start with vetted 
 3.  **End-to-End Browser Verification:** Load into `longmorse-core` compose stack, verify both **Sources -> Add** (embedded samples via `parseStream`) and **Sources -> Import Local File** (`.epub` via `parseLocalFile`).
 
 ### Phase 2 Verified Empirical Probe Results (2026-12-16)
-Probed live with `User-Agent: LongMorse-EPUB/0.2.0 (+https://github.com/LongMorse/LongMorse-EPUB)`:
+Probed live with the `LongMorse-EPUB` `User-Agent` (`+https://github.com/LongMorse/LongMorse-EPUB`):
 *   **Standard Ebooks (`https://standardebooks.org/feeds/atom/new-releases`):** Returns `HTTP/2 200` `application/atom+xml` (`58,403` bytes, 15 entries) with `ETag`, `Last-Modified`, and `304 Not Modified` on `If-None-Match`. However, fetching the Compatible `.epub?source=feed` enclosure link returns `HTTP/2 200` `application/xhtml+xml` ("Your Download Has Started!" patron appeal page with `<meta http-equiv="refresh" ... ?download-token=...>`) instead of `application/epub+zip`. **Outcome:** Excluded from Phase 2 automated defaults.
 *   **Project Gutenberg `today.rss` (`https://www.gutenberg.org/cache/epub/feeds/today.rss`):** Returns `HTTP/2 200` `application/rss+xml` (RSS 0.91, `304` on `If-Modified-Since`), but contained `0` `<item>` entries (`553` bytes). **Outcome:** Excluded from built-in defaults.
 *   **Project Gutenberg Open OPDS/Atom (`https://www.gutenberg.org/ebooks/search.opds/`):**

@@ -111,7 +111,7 @@ Milestone 6 (Verification)           -> Offline `httptest` TCK-mirror suite, CLI
         *   `http.Transport{DialContext: dialer.DialContext, Proxy: nil, DialTLSContext: nil, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, ForceAttemptHTTP2: true, ResponseHeaderTimeout: 0, IdleConnTimeout: 30 * time.Second}` (allowing test injection of a custom `RoundTripper` only in `_test.go` helpers, never via env flags).
         *   `http.Client{Transport: tr, Jar: nil, Timeout: 0, CheckRedirect: ...}` (per-request timeouts are governed by the caller's `ctx`).
         *   `CheckRedirect`: extract `allowedHosts` from a private `context.Context` key attached by `doWithAllowedHosts` (fail closed with `ErrRedirectBlocked` if absent); enforce `len(via) > 3` (allowing at most 3 redirect hops); run `ValidateAllowedHTTPSURL` on `req.URL`; strip `Referer`, `Cookie`, `Authorization`, and `X-LongMorse-*`; return typed `ErrRedirectBlocked` on any rejection (never `http.ErrUseLastResponse`).
-    *   **`User-Agent`:** Passed via `Options.UserAgent` derived from `server.PluginVersion`: `"LongMorse-EPUB/0.2.0 (+https://github.com/LongMorse/LongMorse-EPUB)"`.
+    *   **`User-Agent`:** Passed via `Options.UserAgent` derived from `server.PluginVersion`: `"LongMorse-EPUB/0.1.0 (+https://github.com/LongMorse/LongMorse-EPUB)"`.
     *   **`FetchFeed(ctx, feedURL, allowedHosts, cond Headers{ETag, LastModified}) (FeedFetchResult, error)`:**
         *   Sends `If-None-Match` / `If-Modified-Since` if non-empty.
         *   On `304 Not Modified`: returns `NotModified: true`, preserving caller's prior `ETag` / `LastModified` if the `304` omits them.
@@ -186,7 +186,7 @@ Milestone 6 (Verification)           -> Offline `httptest` TCK-mirror suite, CLI
     *   `deploy/podman-compose.yml`
     *   `docs/self-hosting/README.md` & `README.md`
 *   **Server Details (`internal/server/server.go`):**
-    1.  **Manifest & Version:** Set `PluginVersion = "0.2.0"` and `Capabilities.Search = true`. Keep `New(sampleEntries, workerJS)` thin wrapper around `NewWithOptions(Dependencies{...})` so `EnableFeeds=false` stays clean to construct in Phase 1 tests and `cmd/longmorse-epub`.
+    1.  **Manifest & Version:** Keep `PluginVersion = "0.1.0"` and set `Capabilities.Search = true`. Keep `New(sampleEntries, workerJS)` thin wrapper around `NewWithOptions(Dependencies{...})` so `EnableFeeds=false` stays clean to construct in Phase 1 tests and `cmd/longmorse-epub`.
     2.  **Schema Invariants:** Initialize all `BrowseResponse.Nodes` to `make([]BrowseNode, 0)` (never `nil`/`null`). Populate required non-empty `WorkID` (`= ID`) and `WorkTitle` (`= Title`) on all `"group"` nodes (`samples`, `<feedID>`). Omit `Subtitle`, `Language`, `ContentType`, `ByteSizeEstimate`, `Acquisition` on group nodes (`LibraryEntry: &libFalse`). On `"unit"` feed nodes: `ID = item.WorkRef`, `Kind = "unit"`, `Title = item.Title`, `Subtitle = item.Subtitle`, `WorkID = item.WorkRef`, `WorkTitle = item.Title`, `Language = item.Language`, `ContentType = "application/epub+zip"`, `ByteSizeEstimate = item.ByteSizeEstimate`, `LibraryEntry = &libTrue`, `Acquisition = "download"`.
     3.  **`ServeHTTP` Routing & Deadlines:**
         *   Add route `case p == "/v1/search": s.handleSearch(w, r)`.

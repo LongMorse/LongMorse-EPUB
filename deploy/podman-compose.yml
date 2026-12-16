@@ -1,8 +1,11 @@
-# Starter Podman Compose stack wiring `longmorse-core` with `longmorse-epub`
-# on an isolated `longmorse_internal` network (zero outbound internet egress).
+# Starter Podman Compose stack wiring `longmorse-core` with `longmorse-epub`.
+# By default `longmorse-epub` attaches `default` (for allowlisted public HTTPS feeds) alongside
+# `longmorse_internal` and mounts `./cache/epub` for disk caching.
+# To run strictly zero-egress (samples & local .epub imports only), set `EPUB_ENABLE_FEEDS: "false"`,
+# remove the `default` network from `longmorse-epub`, and omit the `/cache` volume mount.
 #
 # Standalone test usage (from an external runtime directory, e.g. ../longmorse-epub-deploy):
-#   mkdir -p data config
+#   mkdir -p data config cache/epub
 #   cp ../LongMorse-EPUB/deploy/podman-compose.yml ./podman-compose.yml
 #   cp ../LongMorse-EPUB/deploy/examples/plugins.json ./config/plugins.json
 #   # For local http://127.0.0.1:8080 testing without TLS, uncomment LONGMORSE_INSECURE_DEV_COOKIES below.
@@ -44,10 +47,22 @@ services:
     image: ${LONGMORSE_EPUB_IMAGE:-localhost/longmorse-epub:local}
     container_name: longmorse-epub
     restart: unless-stopped
+    volumes:
+      # Rootless Podman (+ SELinux): ":U" remaps UID/GID 65532:65532; ":Z" applies private label.
+      # Stored files are 0644 (dirs 0755) for non-root host backup readability.
+      - ./cache/epub:/cache:rw,U,Z
     environment:
       EPUB_LISTEN_ADDR: ":8083"
-      EPUB_ENABLE_FEEDS: "false"
+      EPUB_ENABLE_FEEDS: "true"
+      EPUB_CACHE_DIR: "/cache"
+      EPUB_CACHE_MAX_BYTES: "512MiB"
+      EPUB_CACHE_INACTIVE_TTL: "off"
+      EPUB_FEED_FRESH_TTL: "1h"
+      EPUB_FEED_MIN_REFRESH_INTERVAL: "60s"
+      EPUB_FEED_UPSTREAM_TIMEOUT: "7s"
+      EPUB_CONTENT_UPSTREAM_TIMEOUT: "20s"
     networks:
+      - default
       - longmorse_internal
 
 networks:

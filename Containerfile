@@ -12,7 +12,11 @@ RUN npm run build:worker
 FROM docker.io/library/golang:1.27-alpine AS go-builder
 WORKDIR /src
 
-COPY go.mod ./
+RUN apk add --no-cache ca-certificates
+
+COPY go.mod go.sum ./
+RUN go mod download
+
 COPY samples ./samples
 COPY cmd ./cmd
 COPY internal ./internal
@@ -24,11 +28,13 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/longmorse-epub ./c
 # Stage 3: Minimal scratch runtime running directly as non-root 65532:65532
 FROM scratch
 
+COPY --from=go-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=go-builder /out/longmorse-epub /usr/local/bin/longmorse-epub
 
 ENV PATH="/usr/local/bin:/usr/bin:/bin"
 ENV EPUB_LISTEN_ADDR=":8083"
 ENV EPUB_ENABLE_FEEDS="false"
+ENV EPUB_CACHE_DIR="/cache"
 USER 65532:65532
 EXPOSE 8083
 

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,8 +13,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	"golang.org/x/sync/singleflight"
+
+	"github.com/LongMorse/LongMorse-EPUB/internal/cache"
+	"github.com/LongMorse/LongMorse-EPUB/internal/config"
+	"github.com/LongMorse/LongMorse-EPUB/internal/limiter"
 	"github.com/LongMorse/LongMorse-EPUB/internal/samples"
+	"github.com/LongMorse/LongMorse-EPUB/internal/upstream"
 )
 
 const (
@@ -21,15 +29,20 @@ const (
 	APIVersion = 1
 	// PluginID identifies the external EPUB source plugin.
 	PluginID = "epub"
-	// PluginVersion is the SemVer version emitted in /v1/manifest.
+	// PluginVersion is the SemVer version emitted in /v1/manifest and User-Agent.
 	PluginVersion = "0.1.0"
 	// DisplayName is the user-visible plugin name emitted in /v1/manifest.
 	DisplayName = "EPUB Books"
+
+	metadataWriteDeadline = 9 * time.Second
+	streamChunkDeadline   = 25 * time.Second
 )
 
 var (
-	nodeParamRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$`)
-	workRefRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)*$`)
+	nodeParamRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$`)
+	workRefRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)*$`)
+	gutenbergIDRe    = regexp.MustCompile(`^([1-9][0-9]{0,7})$`)
+	genericItemKeyRe = regexp.MustCompile(`^[0-9a-f]{24}$`)
 )
 
 // ManifestCapabilities describes supported plugin capabilities.
@@ -61,7 +74,7 @@ type PluginManifest struct {
 	ClientPlugin                 *ClientPlugin        `json:"clientPlugin,omitempty"`
 }
 
-// BrowseNode represents a single item returned by GET /v1/browse.
+// BrowseNode represents a single item returned by GET /v1/browse and GET /v1/search.
 type BrowseNode struct {
 	ID               string `json:"id"`
 	Kind             string `json:"kind"`
@@ -76,7 +89,7 @@ type BrowseNode struct {
 	Acquisition      string `json:"acquisition,omitempty"`
 }
 
-// BrowseResponse wraps GET /v1/browse nodes.
+// BrowseResponse wraps GET /v1/browse and GET /v1/search nodes.
 type BrowseResponse struct {
 	Nodes      []BrowseNode `json:"nodes"`
 	NextCursor string       `json:"nextCursor,omitempty"`
@@ -91,22 +104,138 @@ type errorEnvelope struct {
 	Error errorBody `json:"error"`
 }
 
-// Server serves Plugin Contract v1 endpoints without Go http.ServeMux redirects.
-type Server struct {
-	samplesByID  map[string]samples.Entry
-	browseJSON   []byte
-	manifestJSON []byte
-	manifestETag string
-	workerPath   string
-	workerBytes  []byte
+// Dependencies configures a Server with optional feed/cache/rate-limit services.
+type Dependencies struct {
+	Samples              []samples.Entry
+	WorkerJS             []byte
+	Config               config.Config
+	Cache                *cache.Cache
+	SearchCache          *cache.SearchCache
+	NegativeCache        *cache.NegativeCache
+	Upstream             *upstream.Client
+	UserLimiter          *limiter.UserLimiter
+	AnonLimiter          *limiter.GlobalLimiter
+	FeedGlobalLimiter    *limiter.GlobalLimiter
+	ContentGlobalLimiter *limiter.GlobalLimiter
+	FeedSem              *limiter.Semaphore
+	ContentSem           *limiter.Semaphore
+	BackgroundCtx        context.Context
+	Now                  func() time.Time
 }
 
-// New constructs a Server from validated embedded sample entries and worker JS bytes.
+// Server serves Plugin Contract v1 endpoints without Go http.ServeMux redirects.
+type Server struct {
+	cfg                  config.Config
+	feedsByID            map[string]config.FeedConfig
+	samplesList          []samples.Entry
+	samplesByID          map[string]samples.Entry
+	sampleBrowseJSON     []byte
+	rootBrowseJSON       []byte
+	manifestJSON         []byte
+	manifestETag         string
+	workerPath           string
+	workerBytes          []byte
+	cache                *cache.Cache
+	searchCache          *cache.SearchCache
+	negativeCache        *cache.NegativeCache
+	passthrough          *cache.PassthroughTracker
+	upstream             *upstream.Client
+	userLimiter          *limiter.UserLimiter
+	anonLimiter          *limiter.GlobalLimiter
+	feedGlobalLimiter    *limiter.GlobalLimiter
+	contentGlobalLimiter *limiter.GlobalLimiter
+	feedSem              *limiter.Semaphore
+	contentSem           *limiter.Semaphore
+	feedFlight           singleflight.Group
+	contentFlight        singleflight.Group
+	bgCtx                context.Context
+	now                  func() time.Time
+}
+
+// New constructs an offline samples-only Server from embedded samples and worker JS bytes.
 func New(sampleEntries []samples.Entry, workerJS []byte) (*Server, error) {
-	if len(workerJS) == 0 {
+	cfg, err := config.LoadFromLookup(func(string) string { return "" })
+	if err != nil {
+		return nil, err
+	}
+	return NewWithDependencies(Dependencies{
+		Samples:  sampleEntries,
+		WorkerJS: workerJS,
+		Config:   cfg,
+	})
+}
+
+// NewWithDependencies constructs a Server with full optional feed, search, and cache support.
+func NewWithDependencies(deps Dependencies) (*Server, error) {
+	if len(deps.WorkerJS) == 0 {
 		return nil, errors.New("embedded web worker bundle is empty")
 	}
+	manifestJSON, manifestETag, workerPath, err := buildManifest(deps.WorkerJS)
+	if err != nil {
+		return nil, err
+	}
 
+	now := deps.Now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	bgCtx := deps.BackgroundCtx
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+
+	feedsByID := make(map[string]config.FeedConfig, len(deps.Config.Feeds))
+	for _, f := range deps.Config.Feeds {
+		feedsByID[f.ID] = f
+	}
+	byID := make(map[string]samples.Entry, len(deps.Samples))
+	sampleNodes := buildSampleBrowseNodes(deps.Samples, byID)
+	sampleBrowseJSON, err := json.Marshal(BrowseResponse{Nodes: sampleNodes})
+	if err != nil {
+		return nil, fmt.Errorf("marshal sample browse response: %w", err)
+	}
+	rootBrowseJSON, err := json.Marshal(BrowseResponse{Nodes: buildRootGroups(deps.Config.Feeds)})
+	if err != nil {
+		return nil, fmt.Errorf("marshal root browse response: %w", err)
+	}
+
+	srv := &Server{
+		cfg:                  deps.Config,
+		feedsByID:            feedsByID,
+		samplesList:          append([]samples.Entry(nil), deps.Samples...),
+		samplesByID:          byID,
+		sampleBrowseJSON:     sampleBrowseJSON,
+		rootBrowseJSON:       rootBrowseJSON,
+		manifestJSON:         manifestJSON,
+		manifestETag:         manifestETag,
+		workerPath:           workerPath,
+		workerBytes:          deps.WorkerJS,
+		cache:                deps.Cache,
+		searchCache:          deps.SearchCache,
+		negativeCache:        deps.NegativeCache,
+		passthrough:          cache.NewPassthroughTracker(),
+		upstream:             deps.Upstream,
+		userLimiter:          deps.UserLimiter,
+		anonLimiter:          deps.AnonLimiter,
+		feedGlobalLimiter:    deps.FeedGlobalLimiter,
+		contentGlobalLimiter: deps.ContentGlobalLimiter,
+		feedSem:              deps.FeedSem,
+		contentSem:           deps.ContentSem,
+		bgCtx:                bgCtx,
+		now:                  now,
+	}
+	if srv.cfg.EnableFeeds {
+		if srv.searchCache == nil {
+			srv.searchCache = cache.NewSearchCache(now)
+		}
+		if srv.negativeCache == nil {
+			srv.negativeCache = cache.NewNegativeCache(now)
+		}
+	}
+	return srv, nil
+}
+
+func buildManifest(workerJS []byte) ([]byte, string, string, error) {
 	workerSum := sha256.Sum256(workerJS)
 	workerSHA := hex.EncodeToString(workerSum[:])
 	workerPath := "/v1/client/worker." + workerSHA[:16] + ".js"
@@ -121,7 +250,7 @@ func New(sampleEntries []samples.Entry, workerJS []byte) (*Server, error) {
 		RequiresAuthenticatedUser:    false,
 		Capabilities: ManifestCapabilities{
 			Browse:          true,
-			Search:          false,
+			Search:          true,
 			WorkOutline:     false,
 			LocalExtensions: []string{".epub"},
 			UserCleanup:     false,
@@ -135,14 +264,15 @@ func New(sampleEntries []samples.Entry, workerJS []byte) (*Server, error) {
 
 	manifestJSON, err := json.Marshal(manifest)
 	if err != nil {
-		return nil, fmt.Errorf("marshal manifest: %w", err)
+		return nil, "", "", fmt.Errorf("marshal manifest: %w", err)
 	}
 	manifestSum := sha256.Sum256(manifestJSON)
-	manifestETag := fmt.Sprintf(`"%x"`, manifestSum[:])
+	return manifestJSON, fmt.Sprintf(`"%x"`, manifestSum[:]), workerPath, nil
+}
 
+func buildSampleBrowseNodes(sampleEntries []samples.Entry, byID map[string]samples.Entry) []BrowseNode {
 	libTrue := true
 	nodes := make([]BrowseNode, 0, len(sampleEntries))
-	byID := make(map[string]samples.Entry, len(sampleEntries))
 	for _, entry := range sampleEntries {
 		byID[entry.ID] = entry
 		nodes = append(nodes, BrowseNode{
@@ -159,20 +289,31 @@ func New(sampleEntries []samples.Entry, workerJS []byte) (*Server, error) {
 			Acquisition:      "download",
 		})
 	}
+	return nodes
+}
 
-	browseJSON, err := json.Marshal(BrowseResponse{Nodes: nodes})
-	if err != nil {
-		return nil, fmt.Errorf("marshal browse response: %w", err)
+func buildRootGroups(feedsCfg []config.FeedConfig) []BrowseNode {
+	libFalse := false
+	nodes := make([]BrowseNode, 0, 1+len(feedsCfg))
+	nodes = append(nodes, BrowseNode{
+		ID:           "samples",
+		Kind:         "group",
+		Title:        "Included Sample EPUBs",
+		WorkID:       "samples",
+		WorkTitle:    "Included Sample EPUBs",
+		LibraryEntry: &libFalse,
+	})
+	for _, f := range feedsCfg {
+		nodes = append(nodes, BrowseNode{
+			ID:           f.ID,
+			Kind:         "group",
+			Title:        f.Title,
+			WorkID:       f.ID,
+			WorkTitle:    f.Title,
+			LibraryEntry: &libFalse,
+		})
 	}
-
-	return &Server{
-		samplesByID:  byID,
-		browseJSON:   browseJSON,
-		manifestJSON: manifestJSON,
-		manifestETag: manifestETag,
-		workerPath:   workerPath,
-		workerBytes:  workerJS,
-	}, nil
+	return nodes
 }
 
 // ServeHTTP handles all Plugin Contract v1 routes manually with strict JSON errors.
@@ -195,6 +336,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleManifest(w, r)
 	case p == "/v1/browse":
 		s.handleBrowse(w, r)
+	case p == "/v1/search":
+		s.handleSearch(w, r)
 	case strings.HasPrefix(p, "/v1/content/"):
 		s.handleContent(w, r, strings.TrimPrefix(p, "/v1/content/"))
 	case strings.HasPrefix(p, "/v1/client/"):
@@ -212,51 +355,6 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONBytes(w, r, http.StatusOK, s.manifestJSON)
-}
-
-func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
-	node, cursor, ok := parseBrowseQuery(r.URL.RawQuery)
-	if !ok {
-		writeJSONError(w, r, http.StatusBadRequest, "invalid_request", "Malformed browse query parameters.")
-		return
-	}
-	if cursor != "" {
-		writeJSONError(w, r, http.StatusBadRequest, "invalid_request", "Pagination cursor is not supported for this browse view.")
-		return
-	}
-	if node != "" {
-		if !isValidBrowseNodeID(node) {
-			writeJSONError(w, r, http.StatusBadRequest, "invalid_request", "Invalid browse node identifier.")
-			return
-		}
-		writeJSONError(w, r, http.StatusNotFound, "not_found", "Browse node not found.")
-		return
-	}
-
-	w.Header().Set("Cache-Control", "private, max-age=300")
-	writeJSONBytes(w, r, http.StatusOK, s.browseJSON)
-}
-
-func (s *Server) handleContent(w http.ResponseWriter, r *http.Request, workRef string) {
-	if !workRefRe.MatchString(workRef) {
-		writeJSONError(w, r, http.StatusBadRequest, "invalid_request", "Invalid content work reference.")
-		return
-	}
-	entry, ok := s.samplesByID[workRef]
-	if !ok {
-		writeJSONError(w, r, http.StatusNotFound, "not_found", "Requested EPUB content was not found.")
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/epub+zip")
-	w.Header().Set("Content-Length", strconv.Itoa(len(entry.ArchiveBytes)))
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
-	_, _ = w.Write(entry.ArchiveBytes) //nolint:errcheck // network response write
 }
 
 func (s *Server) handleClient(w http.ResponseWriter, r *http.Request, fullPath string) {
@@ -362,6 +460,13 @@ func stripWeakPrefix(etag string) string {
 		return strings.TrimSpace(etag[2:])
 	}
 	return etag
+}
+
+func setWriteDeadline(w http.ResponseWriter, d time.Duration) {
+	rc := http.NewResponseController(w)
+	if err := rc.SetWriteDeadline(time.Now().Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return
+	}
 }
 
 func writeJSONBytes(w http.ResponseWriter, r *http.Request, status int, body []byte) {
