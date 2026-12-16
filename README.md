@@ -7,7 +7,7 @@ See [docs/designs/longmorse-epub.md](docs/designs/longmorse-epub.md) for the com
 ## Overview
 
 - **Phase 1 (Zero-Egress Local + Bundled Samples):** Runs isolated on `longmorse_internal` with zero outbound network access, providing browser-side local `.epub` file imports (`parseLocalFile`) plus 1–2 embedded public-domain sample `.epub` books (`browse` + `/v1/content/*` `parseStream`).
-- **Phase 2 (Allowlisted Public RSS/Atom Browsing):** Adds operator-allowlisted public ebook feeds (defaulting to free feeds including Standard Ebooks New Releases and Project Gutenberg), short `1h` feed caching with conditional `Cache-Control: no-cache` refresh, and a shared backup-safe bounded LRU `.epub` disk cache (`0644` atomic writes under `:rw,U,Z`).
+- **Phase 2 (Allowlisted Public Feeds, Search & Disk Cache):** Adds operator-allowlisted public ebook feeds (defaulting to Project Gutenberg's open OPDS/Atom Popular and Latest feeds plus search and `nextCursor` pagination, with generic Atom/RSS feeds configurable via `EPUB_FEEDS_FILE` and Standard Ebooks supported via local import), short `1h` feed caching with conditional `Cache-Control: no-cache` refresh, and a shared backup-safe bounded LRU `.epub` disk cache (`0644` atomic writes under `:rw,U,Z`).
 - **Extraction-Ready TypeScript Parser (`web/epub/`):** Isolated EPUB parser supporting EPUB 3 `nav.xhtml` and EPUB 2 `toc.ncx` navigation, Standard Ebooks semantic XHTML conventions (and planned general EPUB fallbacks), zero LongMorse core imports, and thin Web Worker wiring (`web/worker.ts`).
 
 ## Sample & Test Fixture Directories
