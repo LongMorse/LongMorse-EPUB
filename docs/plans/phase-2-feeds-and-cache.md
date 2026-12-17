@@ -1,6 +1,6 @@
 # LongMorse-EPUB — Phase 2 Implementation Plan (Allowlisted Public Feeds, Search, Disk Cache & Core Pagination)
 
-*   **Status:** Proposed Implementation Plan (Pass-1 Audit Fixes Applied)
+*   **Status:** Implemented
 *   **Date:** 2026-12-16
 *   **Design Reference:** [LongMorse-EPUB Technical Design Document](../designs/longmorse-epub.md)
 *   **Sibling Patterns:** `LongMorse-BibleGateway` (`internal/limiter`, `internal/config`), `LongMorse` (`web/`, `contracts/`, `internal/tck/`)

@@ -1,6 +1,6 @@
 # LongMorse-EPUB — Technical Design Document
 
-*   **Status:** Approved (Phase 1 — Implemented); Draft (Phase 2 — Empirically Probed, Pending Review)
+*   **Status:** Implemented (Phase 1 & Phase 2)
 *   **Date:** 2026-12-15
 *   **Scope:** Public external LongMorse `server plugin` + `client plugin` Web Worker (`manifest.id: "epub"`, MIT-licensed)
 *   **Parent Design & Contract Target:** [LongMorse Technical Design (`docs/designs/longmorse.md`)](https://github.com/LongMorse/LongMorse/blob/main/docs/designs/longmorse.md) and Four-Part Plugin Contract v1 (`docs/designs/plugin-contract.md` in `LongMorse`)
