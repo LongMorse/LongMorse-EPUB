@@ -122,26 +122,40 @@ func NewGlobalLimiter(perMin float64, burst, maxPerHour int, now func() time.Tim
 // Peek performs a non-mutating check against both the token bucket and rolling hourly cap
 // before waiting on the upstream concurrency semaphore.
 func (g *GlobalLimiter) Peek() (bool, int) {
+	ok, retry, _ := g.PeekWithReason()
+	return ok, retry
+}
+
+// PeekWithReason performs a non-mutating check returning ok, Retry-After seconds, and
+// limit reason ("hourly_cap" or "token_bucket") when rejected.
+func (g *GlobalLimiter) PeekWithReason() (bool, int, string) {
 	now := g.now().UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	_, retry := g.checkLocked(now, false)
-	return retry == 0, retry
+	ok, retry, reason := g.checkLocked(now, false)
+	return ok, retry, reason
 }
 
 // Allow atomically checks and consumes both the token bucket and rolling hourly miss cap.
 // If either fails, zero quota is consumed.
 func (g *GlobalLimiter) Allow() (bool, int) {
+	ok, retry, _ := g.AllowWithReason()
+	return ok, retry
+}
+
+// AllowWithReason atomically checks and consumes both quotas returning ok, Retry-After
+// seconds, and limit reason ("hourly_cap" or "token_bucket") when rejected.
+func (g *GlobalLimiter) AllowWithReason() (bool, int, string) {
 	now := g.now().UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	_, retry := g.checkLocked(now, true)
-	return retry == 0, retry
+	ok, retry, reason := g.checkLocked(now, true)
+	return ok, retry, reason
 }
 
-func (g *GlobalLimiter) checkLocked(now time.Time, commit bool) (bool, int) {
+func (g *GlobalLimiter) checkLocked(now time.Time, commit bool) (bool, int, string) {
 	g.pruneMissesLocked(now)
 
 	var hourlyWait time.Duration
@@ -157,23 +171,31 @@ func (g *GlobalLimiter) checkLocked(now time.Time, commit bool) (bool, int) {
 	res := g.bucket.ReserveN(now, 1)
 	if !res.OK() {
 		wait := max(time.Second, hourlyWait)
-		return false, retryAfterSeconds(wait)
+		reason := "token_bucket"
+		if hourlyWait > 0 {
+			reason = "hourly_cap"
+		}
+		return false, retryAfterSeconds(wait), reason
 	}
 	bucketWait := res.DelayFrom(now)
 
 	if hourlyWait > 0 || bucketWait > 0 {
 		res.CancelAt(now)
 		wait := max(bucketWait, hourlyWait)
-		return false, retryAfterSeconds(wait)
+		reason := "token_bucket"
+		if hourlyWait > 0 {
+			reason = "hourly_cap"
+		}
+		return false, retryAfterSeconds(wait), reason
 	}
 
 	if !commit {
 		res.CancelAt(now)
-		return true, 0
+		return true, 0, ""
 	}
 
 	g.misses = append(g.misses, now)
-	return true, 0
+	return true, 0, ""
 }
 
 func (g *GlobalLimiter) pruneMissesLocked(now time.Time) {

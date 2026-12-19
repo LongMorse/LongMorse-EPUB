@@ -1,7 +1,7 @@
 # Generic OPDS 2.0 Feed Reader, Scoped Search & Facets
 
 * **Author:** Michael K Johnson
-* **Status:** Proposed (Target: Closed Beta)
+* **Status:** Implemented
 * **Date:** 2026-12-19
 * **Companion Core Design:** [Plugin Contract v1: Scoped Search, Facets & Adaptive Sources UI (`plugin-scoped-search-and-facets.md` in `LongMorse`)](https://github.com/LongMorse/LongMorse/blob/main/docs/designs/plugin-scoped-search-and-facets.md)
 

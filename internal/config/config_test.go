@@ -1,8 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,7 +20,11 @@ func TestLoadFromLookup(t *testing.T) {
 			cfg.CacheDir != "/cache" || cfg.FeedFreshTTL != time.Hour ||
 			cfg.FeedMinRefreshInterval != 60*time.Second ||
 			cfg.CacheMaxBytes != 512*1024*1024 || cfg.FeedUpstreamTimeout != 7*time.Second ||
-			cfg.ContentUpstreamTimeout != 20*time.Second || len(cfg.Feeds) != 2 {
+			cfg.ContentUpstreamTimeout != 20*time.Second || len(cfg.Feeds) != 2 ||
+			cfg.FeedMaxConcurrency != 2 || cfg.FeedGlobalMaxHour != 300 ||
+			cfg.FeedGlobalRatePerMin != 30 || cfg.FeedGlobalRateBurst != 15 ||
+			cfg.UserRatePerMin != 6 || cfg.UserRateBurst != 8 ||
+			cfg.AnonMaxHour != 60 || cfg.AnonRatePerMin != 6 || cfg.AnonRateBurst != 6 {
 			t.Fatalf("unexpected default config: %+v", cfg)
 		}
 	})
@@ -108,7 +115,7 @@ func TestLoadFeedsFileValidation(t *testing.T) {
 		return p
 	}
 
-	valid := writeFile(t, `{"feeds":[{"id":"custom-atom","title":"Custom Feed","format":"atom-rss","feedUrl":"https://books.example.org/feed.xml","allowedHosts":["books.example.org"]}]}`)
+	valid := writeFile(t, `{"feeds":[{"id":"custom_atom","title":"Custom Feed","format":"atom-rss","feedUrl":"https://books.example.org/feed.xml","allowedHosts":["books.example.org"]},{"id":"public-opds2","title":"Public OPDS2","format":"opds2","feedUrl":"https://opds.example.org/catalog.json","allowedHosts":["opds.example.org","cdn.example.org"]}]}`)
 	cfg, err := LoadFromLookup(func(k string) string {
 		if k == "EPUB_FEEDS_FILE" {
 			return valid
@@ -118,8 +125,18 @@ func TestLoadFeedsFileValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid custom feeds failed: %v", err)
 	}
-	if len(cfg.Feeds) != 1 || cfg.HasGutenbergSearch || cfg.Feeds[0].ID != "custom-atom" {
+	if len(cfg.Feeds) != 2 || cfg.HasGutenbergSearch || cfg.Feeds[0].ID != "custom_atom" || cfg.Feeds[1].Format != FormatOPDS2 {
 		t.Fatalf("unexpected custom feeds config: %+v", cfg)
+	}
+
+	// Reject > 32 feeds.
+	var many []string
+	for i := range 33 {
+		many = append(many, fmt.Sprintf(`{"id":"feed-%d","title":"F %d","format":"opds2","feedUrl":"https://opds.example.org/%d","allowedHosts":["opds.example.org"]}`, i, i, i))
+	}
+	manyFile := writeFile(t, `{"feeds":[`+strings.Join(many, ",")+`]}`)
+	if _, err := LoadFeedsFile(manyFile); err == nil {
+		t.Fatalf("expected error for >32 feeds")
 	}
 
 	badPayloads := []string{
@@ -146,5 +163,17 @@ func TestLoadFeedsFileValidation(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("case %d: expected validation error for %s", i, payload)
 		}
+	}
+}
+
+func TestExampleFeedsFileMatchesDefaults(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "deploy", "examples", "feeds.json")
+	parsed, err := LoadFeedsFile(examplePath)
+	if err != nil {
+		t.Fatalf("LoadFeedsFile(%s): %v", examplePath, err)
+	}
+	want := DefaultFeeds()
+	if !reflect.DeepEqual(parsed, want) {
+		t.Fatalf("deploy/examples/feeds.json mismatch:\ngot:  %+v\nwant: %+v", parsed, want)
 	}
 }

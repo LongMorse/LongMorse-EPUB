@@ -1,11 +1,14 @@
 package cache
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -191,8 +194,8 @@ func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
 
 	// Search LRU normalized keys + NegativeCache + PassthroughTracker cleanup.
 	sc := NewSearchCache(clock)
-	sc.Put(SearchCacheKey("  Pride  AND  Prejudice ", "p2"), feeds.ParsedPage{Items: []feeds.FeedItem{{WorkRef: "gutenberg/1342", Title: "P"}}})
-	if _, fresh, ok := sc.Get(SearchCacheKey("pride and prejudice", "p2"), time.Hour); !ok || !fresh {
+	sc.PutPage(ScopedSearchCacheKey("gutenberg", "  Pride  AND  Prejudice ", nil, "p2"), feeds.ParsedPage{Items: []feeds.FeedItem{{WorkRef: "gutenberg/1342", Title: "P"}}})
+	if _, fresh, ok := sc.GetPage(ScopedSearchCacheKey("gutenberg-popular", "pride and prejudice", nil, "p2"), time.Hour); !ok || !fresh {
 		t.Fatalf("expected normalized search hit")
 	}
 
@@ -225,5 +228,151 @@ func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
 	rel2(c)
 	if _, err := os.Stat(ptPath); !os.IsNotExist(err) {
 		t.Fatalf("expected temp unlinked at refcount 0, err=%v", err)
+	}
+}
+
+func TestScopedSearchKeyAndUpsertSkipWrite(t *testing.T) {
+	k1 := ScopedSearchCacheKey("gutenberg-popular", "  Dorian Gray ", map[string]string{"author": "Wilde", "lang": "en"}, "")
+	k2 := ScopedSearchCacheKey("gutenberg-latest", "dorian   gray", map[string]string{"lang": "en", "author": "Wilde"}, "")
+	if k1 != k2 {
+		t.Fatalf("expected gutenberg aliases and sorted fields to share key: %q != %q", k1, k2)
+	}
+	k3 := ScopedSearchCacheKey("opds-cat", "dorian gray", map[string]string{"author": "Wilde"}, "")
+	if k3 == k1 {
+		t.Fatalf("expected distinct scope to isolate key")
+	}
+
+	now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	c, err := New(Options{
+		RootDir: t.TempDir(),
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close cache: %v", err)
+		}
+	})
+
+	itemKey := strings.Repeat("b", 24)
+	items := []feeds.FeedItem{{WorkRef: "cat/" + itemKey, Title: "Book", DirectEPUBURL: "https://catalog.example/b.epub"}}
+	if err := c.UpsertFeedItems("cat", items); err != nil {
+		t.Fatalf("first UpsertFeedItems: %v", err)
+	}
+	idxPath := filepath.Join(c.root.Name(), "feeds", "items", "cat.json")
+	past := now.Add(-10 * time.Minute)
+	if err := os.Chtimes(idxPath, past, past); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	// Repeating identical items within touchThrottleInterval must skip rewriting disk file.
+	now = now.Add(5 * time.Minute)
+	if err := c.UpsertFeedItems("cat", items); err != nil {
+		t.Fatalf("second UpsertFeedItems: %v", err)
+	}
+	info, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatalf("stat idx: %v", err)
+	}
+	if !info.ModTime().Equal(past) {
+		t.Fatalf("expected unchanged UpsertFeedItems to skip disk write, mtime=%v want=%v", info.ModTime(), past)
+	}
+}
+
+func TestPartitionedCacheConcurrencyAndCloseDeadline(t *testing.T) {
+	c, err := New(Options{
+		RootDir:  t.TempDir(),
+		MaxBytes: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 25 {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				feedID := fmt.Sprintf("f%d", worker%2)
+				key := fmt.Sprintf("p%d", i%5)
+				if _, pErr := c.PutBrowse(feedID, key, feeds.ParsedPage{
+					CanonicalURL: "https://catalog.example/" + key,
+					Items:        []feeds.FeedItem{{WorkRef: feedID + "/" + strings.Repeat("a", 24), Title: "T"}},
+				}, "", ""); pErr != nil && !errors.Is(pErr, errCacheClosed) {
+					t.Errorf("PutBrowse: %v", pErr)
+				}
+				_, _, _, _ = c.GetBrowse(feedID, key, time.Hour)
+				if uErr := c.UpsertFeedItems(feedID, []feeds.FeedItem{{
+					WorkRef:       feedID + "/" + strings.Repeat("a", 24),
+					Title:         "T",
+					DirectEPUBURL: "https://catalog.example/book.epub",
+				}}); uErr != nil && !errors.Is(uErr, errCacheClosed) {
+					t.Errorf("UpsertFeedItems: %v", uErr)
+				}
+				_, _ = c.ResolveFeedItemURL(feedID, strings.Repeat("a", 24))
+
+				if tf, tmp, tErr := c.CreateTempEPUBFile(feedID); tErr == nil {
+					if _, wErr := tf.Write([]byte("PK\x03\x04concurrent-epub")); wErr != nil {
+						t.Errorf("Write temp: %v", wErr)
+					}
+					if cErr := c.CommitTempEPUB(feedID, tmp, fmt.Sprintf("%024d", i), tf, EPUBMeta{
+						WorkRef:    feedID + "/" + fmt.Sprintf("%024d", i),
+						SourceHost: "catalog.example",
+						SizeBytes:  19,
+					}); cErr != nil && !errors.Is(cErr, errCacheClosed) {
+						t.Errorf("CommitTempEPUB: %v", cErr)
+					}
+				}
+				if ef, _, ok := c.OpenEPUB(feedID, fmt.Sprintf("%024d", i)); ok {
+					if closeErr := ef.Close(); closeErr != nil {
+						t.Errorf("Close opened EPUB: %v", closeErr)
+					}
+				}
+				if sErr := c.SweepOrphanTempFiles(time.Minute); sErr != nil && !errors.Is(sErr, errCacheClosed) {
+					t.Errorf("SweepOrphanTempFiles: %v", sErr)
+				}
+				if prErr := c.Prune(); prErr != nil && !errors.Is(prErr, errCacheClosed) {
+					t.Errorf("Prune: %v", prErr)
+				}
+			}
+		}(g)
+	}
+
+	// Concurrently invoke Close mid-flight to verify no deadlock on browseMu->itemsMu->epubMu order.
+	time.Sleep(20 * time.Millisecond)
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- c.Close()
+	}()
+
+	workersDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(workersDone)
+	}()
+
+	select {
+	case cErr := <-closeDone:
+		if cErr != nil {
+			t.Fatalf("Close error: %v", cErr)
+		}
+	case <-ctx.Done():
+		t.Fatalf("Close timed out after 5s — possible partition lock deadlock")
+	}
+
+	select {
+	case <-workersDone:
+	case <-ctx.Done():
+		t.Fatalf("Workers timed out after Close — possible deadlock")
 	}
 }

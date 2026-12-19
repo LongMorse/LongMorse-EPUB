@@ -1,4 +1,5 @@
 /longmorse-epub
+/longmorse-epub-probe
 *.out
 .DS_Store
 /cache/

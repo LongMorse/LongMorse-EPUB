@@ -58,17 +58,26 @@ func TestGlobalLimiterAtomicHourlyAndBucket(t *testing.T) {
 	if ok, _ := gl.Allow(); !ok {
 		t.Fatalf("expected miss 2 allowed")
 	}
-	if ok, retry := gl.Peek(); ok || retry <= 0 {
-		t.Fatalf("expected Peek rejection after hourly cap, got (%v, %d)", ok, retry)
+	if ok, retry, reason := gl.PeekWithReason(); ok || retry <= 0 || reason != "hourly_cap" {
+		t.Fatalf("expected PeekWithReason hourly_cap rejection, got (%v, %d, %q)", ok, retry, reason)
 	}
-	if ok, retry := gl.Allow(); ok || retry <= 0 {
-		t.Fatalf("expected Allow rejection at hourly cap, got (%v, %d)", ok, retry)
+	if ok, retry, reason := gl.AllowWithReason(); ok || retry <= 0 || reason != "hourly_cap" {
+		t.Fatalf("expected AllowWithReason hourly_cap rejection, got (%v, %d, %q)", ok, retry, reason)
 	}
 
 	// Verify rejected call did not consume token-bucket burst token: after 61m, 3rd call succeeds immediately.
 	now = now.Add(61 * time.Minute)
-	if ok, _ := gl.Allow(); !ok {
-		t.Fatalf("expected miss 3 allowed after hourly window expires")
+	if ok, _, reason := gl.AllowWithReason(); !ok || reason != "" {
+		t.Fatalf("expected miss 3 allowed after hourly window expires, got (%v, %q)", ok, reason)
+	}
+
+	// Verify token_bucket reason when burst=1 and hourly cap=10 is exhausted.
+	glBucket := NewGlobalLimiter(6, 1, 10, clock)
+	if ok, _, _ := glBucket.AllowWithReason(); !ok {
+		t.Fatalf("expected bucket 1 allowed")
+	}
+	if ok, retry, reason := glBucket.PeekWithReason(); ok || retry <= 0 || reason != "token_bucket" {
+		t.Fatalf("expected token_bucket reason, got (%v, %d, %q)", ok, retry, reason)
 	}
 }
 

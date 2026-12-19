@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,6 +14,7 @@ import (
 	"github.com/LongMorse/LongMorse-EPUB/internal/cache"
 	"github.com/LongMorse/LongMorse-EPUB/internal/config"
 	"github.com/LongMorse/LongMorse-EPUB/internal/limiter"
+	"github.com/LongMorse/LongMorse-EPUB/internal/obs"
 	"github.com/LongMorse/LongMorse-EPUB/internal/samples"
 	"github.com/LongMorse/LongMorse-EPUB/internal/server"
 	"github.com/LongMorse/LongMorse-EPUB/internal/upstream"
@@ -24,11 +24,12 @@ import (
 
 const maintenanceInterval = 15 * time.Minute
 
-func buildServerDependencies(bgCtx context.Context, cfg config.Config, sampleEntries []samples.Entry) (server.Dependencies, *cache.Cache, error) {
+func buildServerDependencies(bgCtx context.Context, cfg config.Config, sampleEntries []samples.Entry, logger *obs.Logger) (server.Dependencies, *cache.Cache, error) {
 	deps := server.Dependencies{
 		Samples:       sampleEntries,
 		WorkerJS:      web.WorkerJS,
 		Config:        cfg,
+		Logger:        logger,
 		BackgroundCtx: bgCtx,
 	}
 	if !cfg.EnableFeeds {
@@ -68,9 +69,18 @@ func buildServerDependencies(bgCtx context.Context, cfg config.Config, sampleEnt
 }
 
 func run() error {
+	logger := obs.NewLogger(os.Stdout)
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	if !cfg.EnableFeeds && cfg.FeedsFile != "" {
+		logger.WarnThrottled(
+			"config_warning",
+			"EPUB_FEEDS_FILE",
+			"EPUB_FEEDS_FILE is set while EPUB_ENABLE_FEEDS is false; remote feeds remain disabled",
+			obs.DefaultCooldown,
+		)
 	}
 	sampleEntries, err := samples.Load(samplesembed.FS)
 	if err != nil {
@@ -80,19 +90,20 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	deps, diskCache, err := buildServerDependencies(ctx, cfg, sampleEntries)
+	deps, diskCache, err := buildServerDependencies(ctx, cfg, sampleEntries, logger)
 	if err != nil {
 		return err
 	}
 	if diskCache != nil {
 		defer diskCache.Close() //nolint:errcheck // shutdown cleanup
-		go runMaintenanceLoop(ctx, diskCache)
+		go runMaintenanceLoop(ctx, diskCache, logger)
 	}
 
 	handler, err := server.NewWithDependencies(deps)
 	if err != nil {
 		return fmt.Errorf("init HTTP server: %w", err)
 	}
+	handler.StartBootWarm()
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -106,7 +117,12 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("longmorse-epub %s listening on %s (samples=%d, feedsEnabled=%v)", server.PluginVersion, cfg.ListenAddr, len(sampleEntries), cfg.EnableFeeds)
+		logger.Info("longmorse-epub listening",
+			"version", server.PluginVersion,
+			"addr", cfg.ListenAddr,
+			"samples", len(sampleEntries),
+			"feeds_enabled", cfg.EnableFeeds,
+		)
 		if listenErr := srv.ListenAndServe(); listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
 			errCh <- listenErr
 		}
@@ -117,13 +133,14 @@ func run() error {
 	case listenErr := <-errCh:
 		return listenErr
 	case <-ctx.Done():
+		stop()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)
 	}
 }
 
-func runMaintenanceLoop(ctx context.Context, diskCache *cache.Cache) {
+func runMaintenanceLoop(ctx context.Context, diskCache *cache.Cache, logger *obs.Logger) {
 	ticker := time.NewTicker(maintenanceInterval)
 	defer ticker.Stop()
 	for {
@@ -132,10 +149,10 @@ func runMaintenanceLoop(ctx context.Context, diskCache *cache.Cache) {
 			return
 		case <-ticker.C:
 			if err := diskCache.SweepOrphanTempFiles(5 * time.Minute); err != nil {
-				log.Printf("orphan temp sweep error: %v", err)
+				logger.Warn("orphan temp sweep error", "error", err.Error())
 			}
 			if err := diskCache.Prune(); err != nil {
-				log.Printf("cache prune error: %v", err)
+				logger.Warn("cache prune error", "error", err.Error())
 			}
 		}
 	}

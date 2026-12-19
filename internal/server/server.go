@@ -10,16 +10,21 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
 
 	"github.com/LongMorse/LongMorse-EPUB/internal/cache"
 	"github.com/LongMorse/LongMorse-EPUB/internal/config"
+	"github.com/LongMorse/LongMorse-EPUB/internal/feeds"
 	"github.com/LongMorse/LongMorse-EPUB/internal/limiter"
+	"github.com/LongMorse/LongMorse-EPUB/internal/obs"
 	"github.com/LongMorse/LongMorse-EPUB/internal/samples"
 	"github.com/LongMorse/LongMorse-EPUB/internal/upstream"
 )
@@ -89,10 +94,47 @@ type BrowseNode struct {
 	Acquisition      string `json:"acquisition,omitempty"`
 }
 
+// BrowseSearchField describes an optional structured search field supported by a scope.
+type BrowseSearchField struct {
+	Name        string `json:"name"`
+	Label       string `json:"label"`
+	Placeholder string `json:"placeholder,omitempty"`
+}
+
+// BrowseSearchScope describes one selectable catalog search scope and its optional fields.
+type BrowseSearchScope struct {
+	ID     string              `json:"id"`
+	Label  string              `json:"label"`
+	Fields []BrowseSearchField `json:"fields,omitempty"`
+}
+
+// BrowseSearchCapabilities describes scoped search support for a browse or search response.
+type BrowseSearchCapabilities struct {
+	Supported   bool                `json:"supported"`
+	ActiveScope string              `json:"activeScope,omitempty"`
+	Scopes      []BrowseSearchScope `json:"scopes,omitempty"`
+}
+
+// BrowseFacetOption describes one opaque hypermedia facet filter link.
+type BrowseFacetOption struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Count  *int   `json:"count,omitempty"`
+	Active *bool  `json:"active,omitempty"`
+}
+
+// BrowseFacetGroup describes a collapsible facet filter group returned with browse/search results.
+type BrowseFacetGroup struct {
+	Title   string              `json:"title"`
+	Options []BrowseFacetOption `json:"options"`
+}
+
 // BrowseResponse wraps GET /v1/browse and GET /v1/search nodes.
 type BrowseResponse struct {
-	Nodes      []BrowseNode `json:"nodes"`
-	NextCursor string       `json:"nextCursor,omitempty"`
+	Nodes      []BrowseNode              `json:"nodes"`
+	NextCursor string                    `json:"nextCursor,omitempty"`
+	Search     *BrowseSearchCapabilities `json:"search,omitempty"`
+	Facets     []BrowseFacetGroup        `json:"facets,omitempty"`
 }
 
 type errorBody struct {
@@ -104,6 +146,19 @@ type errorEnvelope struct {
 	Error errorBody `json:"error"`
 }
 
+type rootDescState int
+
+const (
+	rootDescUnloaded rootDescState = iota
+	rootDescSearchless
+	rootDescSearchable
+)
+
+type rootDescEntry struct {
+	state rootDescState
+	desc  *feeds.SearchDescriptor
+}
+
 // Dependencies configures a Server with optional feed/cache/rate-limit services.
 type Dependencies struct {
 	Samples              []samples.Entry
@@ -112,6 +167,7 @@ type Dependencies struct {
 	Cache                *cache.Cache
 	SearchCache          *cache.SearchCache
 	NegativeCache        *cache.NegativeCache
+	NavTokens            *cache.NavTokenLRU
 	Upstream             *upstream.Client
 	UserLimiter          *limiter.UserLimiter
 	AnonLimiter          *limiter.GlobalLimiter
@@ -119,8 +175,10 @@ type Dependencies struct {
 	ContentGlobalLimiter *limiter.GlobalLimiter
 	FeedSem              *limiter.Semaphore
 	ContentSem           *limiter.Semaphore
+	Logger               *obs.Logger
 	BackgroundCtx        context.Context
 	Now                  func() time.Time
+	BootBackoff          func(attempt int) time.Duration
 }
 
 // Server serves Plugin Contract v1 endpoints without Go http.ServeMux redirects.
@@ -130,7 +188,6 @@ type Server struct {
 	samplesList          []samples.Entry
 	samplesByID          map[string]samples.Entry
 	sampleBrowseJSON     []byte
-	rootBrowseJSON       []byte
 	manifestJSON         []byte
 	manifestETag         string
 	workerPath           string
@@ -138,6 +195,7 @@ type Server struct {
 	cache                *cache.Cache
 	searchCache          *cache.SearchCache
 	negativeCache        *cache.NegativeCache
+	navTokens            *cache.NavTokenLRU
 	passthrough          *cache.PassthroughTracker
 	upstream             *upstream.Client
 	userLimiter          *limiter.UserLimiter
@@ -146,8 +204,15 @@ type Server struct {
 	contentGlobalLimiter *limiter.GlobalLimiter
 	feedSem              *limiter.Semaphore
 	contentSem           *limiter.Semaphore
+	cooldown             *hostCooldown
+	logger               *obs.Logger
+	rootDescsMu          sync.RWMutex
+	rootDescs            map[string]rootDescEntry
 	feedFlight           singleflight.Group
 	contentFlight        singleflight.Group
+	bootWarmOnce         sync.Once
+	bootWarmDone         atomic.Bool
+	bootBackoff          func(attempt int) time.Duration
 	bgCtx                context.Context
 	now                  func() time.Time
 }
@@ -194,9 +259,14 @@ func NewWithDependencies(deps Dependencies) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal sample browse response: %w", err)
 	}
-	rootBrowseJSON, err := json.Marshal(BrowseResponse{Nodes: buildRootGroups(deps.Config.Feeds)})
-	if err != nil {
-		return nil, fmt.Errorf("marshal root browse response: %w", err)
+
+	logger := deps.Logger
+	if logger == nil {
+		logger = obs.NewLogger(os.Stdout).WithClock(now)
+	}
+	bootBackoff := deps.BootBackoff
+	if bootBackoff == nil {
+		bootBackoff = defaultBootBackoff
 	}
 
 	srv := &Server{
@@ -205,7 +275,6 @@ func NewWithDependencies(deps Dependencies) (*Server, error) {
 		samplesList:          append([]samples.Entry(nil), deps.Samples...),
 		samplesByID:          byID,
 		sampleBrowseJSON:     sampleBrowseJSON,
-		rootBrowseJSON:       rootBrowseJSON,
 		manifestJSON:         manifestJSON,
 		manifestETag:         manifestETag,
 		workerPath:           workerPath,
@@ -213,6 +282,7 @@ func NewWithDependencies(deps Dependencies) (*Server, error) {
 		cache:                deps.Cache,
 		searchCache:          deps.SearchCache,
 		negativeCache:        deps.NegativeCache,
+		navTokens:            deps.NavTokens,
 		passthrough:          cache.NewPassthroughTracker(),
 		upstream:             deps.Upstream,
 		userLimiter:          deps.UserLimiter,
@@ -221,8 +291,15 @@ func NewWithDependencies(deps Dependencies) (*Server, error) {
 		contentGlobalLimiter: deps.ContentGlobalLimiter,
 		feedSem:              deps.FeedSem,
 		contentSem:           deps.ContentSem,
+		cooldown:             newHostCooldown(now),
+		logger:               logger,
+		rootDescs:            make(map[string]rootDescEntry),
+		bootBackoff:          bootBackoff,
 		bgCtx:                bgCtx,
 		now:                  now,
+	}
+	if srv.navTokens == nil {
+		srv.navTokens = cache.NewNavTokenLRU()
 	}
 	if srv.cfg.EnableFeeds {
 		if srv.searchCache == nil {
@@ -231,6 +308,8 @@ func NewWithDependencies(deps Dependencies) (*Server, error) {
 		if srv.negativeCache == nil {
 			srv.negativeCache = cache.NewNegativeCache(now)
 		}
+	} else {
+		srv.bootWarmDone.Store(true)
 	}
 	return srv, nil
 }
@@ -318,6 +397,9 @@ func buildRootGroups(feedsCfg []config.FeedConfig) []BrowseNode {
 
 // ServeHTTP handles all Plugin Contract v1 routes manually with strict JSON errors.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if rid := strings.TrimSpace(r.Header.Get("X-Request-ID")); rid != "" {
+		r = r.WithContext(obs.WithRequestID(r.Context(), rid))
+	}
 	if !isSafeRequestPath(r.URL.EscapedPath(), r.URL.Path) {
 		writeJSONError(w, r, http.StatusBadRequest, "invalid_request", "Invalid request path.")
 		return

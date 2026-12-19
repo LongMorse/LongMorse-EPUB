@@ -1,9 +1,9 @@
 package cache
 
 import (
-	"container/list"
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,11 +28,8 @@ type SearchEntry struct {
 
 // SearchCache is a bounded in-memory LRU cache for live search pages.
 type SearchCache struct {
-	mu         sync.Mutex
-	ll         *list.List
-	items      map[string]*list.Element
-	totalBytes int
-	now        func() time.Time
+	lru *lruCache[string, SearchEntry]
+	now func() time.Time
 }
 
 // NewSearchCache constructs an in-memory search LRU cache (64 entries / 4 MiB max).
@@ -41,29 +38,47 @@ func NewSearchCache(now func() time.Time) *SearchCache {
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	return &SearchCache{
-		ll:    list.New(),
-		items: make(map[string]*list.Element),
-		now:   now,
+		lru: newLRUCache[string, SearchEntry](maxSearchEntries, maxSearchBytes, func(e SearchEntry) int {
+			return e.SizeBytes
+		}),
+		now: now,
 	}
 }
 
-// SearchCacheKey normalizes query case/whitespace alongside canonical cursor.
-func SearchCacheKey(query, cursor string) string {
-	norm := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(query))), " ")
-	return norm + "\x00" + cursor
+// ScopedSearchCacheKey constructs a collision-free key from normalized scope, query,
+// sorted field_* parameters, and pagination cursor.
+func ScopedSearchCacheKey(scopeID, query string, fields map[string]string, cursor string) string {
+	scope := strings.TrimSpace(scopeID)
+	if scope == "gutenberg" || strings.HasPrefix(scope, "gutenberg-") {
+		scope = "gutenberg"
+	}
+	normQ := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(query))), " ")
+
+	var fieldParts []string
+	if len(fields) > 0 {
+		keys := make([]string, 0, len(fields))
+		for k := range fields {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			v := strings.TrimSpace(fields[k])
+			if v != "" {
+				fieldParts = append(fieldParts, k+"="+v)
+			}
+		}
+	}
+	return scope + "\x00" + normQ + "\x00" + strings.Join(fieldParts, "\x01") + "\x00" + cursor
 }
 
 // Get returns a cached SearchEntry and whether FetchedAt is still within freshTTL.
 func (s *SearchCache) Get(key string, freshTTL time.Duration) (SearchEntry, bool, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.GetPage(key, freshTTL)
+}
 
-	elem, ok := s.items[key]
-	if !ok {
-		return SearchEntry{}, false, false
-	}
-	s.ll.MoveToFront(elem)
-	entry, ok := elem.Value.(SearchEntry)
+// GetPage returns a cached SearchEntry and whether FetchedAt is still within freshTTL.
+func (s *SearchCache) GetPage(key string, freshTTL time.Duration) (SearchEntry, bool, bool) {
+	entry, ok := s.lru.get(key, true)
 	if !ok {
 		return SearchEntry{}, false, false
 	}
@@ -73,6 +88,11 @@ func (s *SearchCache) Get(key string, freshTTL time.Duration) (SearchEntry, bool
 
 // Put stores a SearchEntry and enforces entry-count and byte-size LRU caps.
 func (s *SearchCache) Put(key string, page feeds.ParsedPage) SearchEntry {
+	return s.PutPage(key, page)
+}
+
+// PutPage stores a SearchEntry and enforces entry-count and byte-size LRU caps.
+func (s *SearchCache) PutPage(key string, page feeds.ParsedPage) SearchEntry {
 	page.SchemaVersion = 1
 	if page.Items == nil {
 		page.Items = make([]feeds.FeedItem, 0)
@@ -88,37 +108,7 @@ func (s *SearchCache) Put(key string, page feeds.ParsedPage) SearchEntry {
 		FetchedAt: s.now().UTC(),
 		SizeBytes: sizeBytes,
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if entry.SizeBytes > maxSearchBytes {
-		return entry
-	}
-	if elem, ok := s.items[key]; ok {
-		if old, isEntry := elem.Value.(SearchEntry); isEntry {
-			s.totalBytes -= old.SizeBytes
-		}
-		elem.Value = entry
-		s.ll.MoveToFront(elem)
-		s.totalBytes += entry.SizeBytes
-	} else {
-		elem := s.ll.PushFront(entry)
-		s.items[key] = elem
-		s.totalBytes += entry.SizeBytes
-	}
-
-	for s.ll.Len() > maxSearchEntries || s.totalBytes > maxSearchBytes {
-		tail := s.ll.Back()
-		if tail == nil {
-			break
-		}
-		s.ll.Remove(tail)
-		if old, isEntry := tail.Value.(SearchEntry); isEntry {
-			delete(s.items, old.Key)
-			s.totalBytes -= old.SizeBytes
-		}
-	}
+	s.lru.put(key, entry, nil)
 	return entry
 }
 
@@ -133,10 +123,8 @@ type NegativeEntry struct {
 
 // NegativeCache stores deterministic 404 / oversized / non-ZIP EPUB failures up to 5m.
 type NegativeCache struct {
-	mu    sync.Mutex
-	ll    *list.List
-	items map[string]*list.Element
-	now   func() time.Time
+	lru *lruCache[string, NegativeEntry]
+	now func() time.Time
 }
 
 // NewNegativeCache allocates a bounded deterministic failure cache.
@@ -145,62 +133,31 @@ func NewNegativeCache(now func() time.Time) *NegativeCache {
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	return &NegativeCache{
-		ll:    list.New(),
-		items: make(map[string]*list.Element),
-		now:   now,
+		lru: newLRUCache[string, NegativeEntry](maxNegativeEntries, 0, nil),
+		now: now,
 	}
 }
 
 // Get returns a non-expired negative entry, evicting expired hits lazily.
 func (n *NegativeCache) Get(key string) (NegativeEntry, bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	elem, ok := n.items[key]
-	if !ok {
-		return NegativeEntry{}, false
-	}
-	entry, ok := elem.Value.(NegativeEntry)
-	if !ok || n.now().UTC().Sub(entry.RecordedAt) >= negativeCacheTTL {
-		n.ll.Remove(elem)
-		delete(n.items, key)
-		return NegativeEntry{}, false
-	}
-	return entry, true
+	now := n.now().UTC()
+	return n.lru.getOrDelete(key, func(e NegativeEntry) bool {
+		return now.Sub(e.RecordedAt) < negativeCacheTTL
+	})
 }
 
 // Put records a deterministic failure entry.
 func (n *NegativeCache) Put(key string, statusCode int, code, message string) {
-	entry := NegativeEntry{
+	n.lru.put(key, NegativeEntry{
 		Key:        key,
 		StatusCode: statusCode,
 		Code:       code,
 		Message:    message,
 		RecordedAt: n.now().UTC(),
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	if elem, ok := n.items[key]; ok {
-		elem.Value = entry
-		n.ll.MoveToFront(elem)
-		return
-	}
-	elem := n.ll.PushFront(entry)
-	n.items[key] = elem
-	for n.ll.Len() > maxNegativeEntries {
-		tail := n.ll.Back()
-		if tail == nil {
-			break
-		}
-		n.ll.Remove(tail)
-		if old, isEntry := tail.Value.(NegativeEntry); isEntry {
-			delete(n.items, old.Key)
-		}
-	}
+	}, nil)
 }
 
-// PassthroughState coordinates cleanup of >MaxBytes uncached EPUB temp files across
+// PassthroughTracker coordinates cleanup of >MaxBytes uncached EPUB temp files across
 // singleflight waiters and early client disconnects.
 type PassthroughTracker struct {
 	mu     sync.Mutex

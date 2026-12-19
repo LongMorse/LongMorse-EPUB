@@ -5,6 +5,7 @@ web-build:
 
 build: web-build
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o longmorse-epub ./cmd/longmorse-epub
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o longmorse-epub-probe ./cmd/longmorse-epub-probe
 
 test: web-build
 	go test -race -count=1 -cover ./...
@@ -25,7 +26,7 @@ container:
 	podman build -t localhost/longmorse-epub:local -f Containerfile .
 
 clean:
-	rm -rf longmorse-epub web/dist dist-test
+	rm -rf longmorse-epub longmorse-epub-probe web/dist dist-test
 
 hygiene:
 	@bad=$$(git ls-files | xargs -r grep -nE '([/]home/[A-Za-z0-9._-]+|[/]Users/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+)' || true); \

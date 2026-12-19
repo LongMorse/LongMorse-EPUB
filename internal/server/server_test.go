@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,7 +20,9 @@ import (
 
 	"github.com/LongMorse/LongMorse-EPUB/internal/cache"
 	"github.com/LongMorse/LongMorse-EPUB/internal/config"
+	"github.com/LongMorse/LongMorse-EPUB/internal/feeds"
 	"github.com/LongMorse/LongMorse-EPUB/internal/limiter"
+	"github.com/LongMorse/LongMorse-EPUB/internal/obs"
 	"github.com/LongMorse/LongMorse-EPUB/internal/samples"
 	"github.com/LongMorse/LongMorse-EPUB/internal/upstream"
 )
@@ -695,5 +699,675 @@ func TestPhase2ContentFallbackNegativeCacheLimitersPassthroughAndTCKMirror(t *te
 	var searchResp BrowseResponse
 	if err := json.Unmarshal(assertOK("/v1/search?q=test"), &searchResp); err != nil || len(searchResp.Nodes) == 0 {
 		t.Fatalf("TCK /v1/search?q=test failed: %+v err=%v", searchResp, err)
+	}
+}
+
+type opds2TestEnv struct {
+	srv       *Server
+	diskCache *cache.Cache
+	navTokens *cache.NavTokenLRU
+	logBuf    *bytes.Buffer
+	clockMu   *sync.Mutex
+	now       *time.Time
+	hits      map[string]int
+}
+
+func newOPDS2TestEnv(t *testing.T, feedsCfg []config.FeedConfig, handler http.HandlerFunc) *opds2TestEnv {
+	t.Helper()
+	now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	var hitMu sync.Mutex
+	hits := make(map[string]int)
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Path
+		if r.URL.RawQuery != "" {
+			key += "?" + r.URL.RawQuery
+		}
+		hitMu.Lock()
+		hits[key]++
+		hitMu.Unlock()
+		handler(w, r)
+	}))
+	t.Cleanup(tlsSrv.Close)
+
+	cacheDir := t.TempDir()
+	diskCache, err := cache.New(cache.Options{
+		RootDir:  cacheDir,
+		MaxBytes: 1024 * 1024,
+		Now:      clock,
+	})
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := diskCache.Close(); err != nil {
+			t.Errorf("close cache: %v", err)
+		}
+	})
+
+	feedSem, err := limiter.NewSemaphore(2)
+	if err != nil {
+		t.Fatalf("feedSem: %v", err)
+	}
+	contentSem, err := limiter.NewSemaphore(1)
+	if err != nil {
+		t.Fatalf("contentSem: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := obs.NewLogger(&logBuf).WithClock(clock)
+	navTokens := cache.NewNavTokenLRU()
+	sampleBytes := []byte("PK\x03\x04local-sample")
+	cfg := config.Config{
+		ListenAddr:              ":0",
+		EnableFeeds:             true,
+		CacheDir:                cacheDir,
+		FeedFreshTTL:            time.Hour,
+		FeedMinRefreshInterval:  60 * time.Second,
+		CacheMaxBytes:           1024 * 1024,
+		FeedUpstreamTimeout:     5 * time.Second,
+		ContentUpstreamTimeout:  5 * time.Second,
+		FeedGlobalRatePerMin:    300,
+		FeedGlobalRateBurst:     50,
+		FeedGlobalMaxHour:       300,
+		ContentGlobalRatePerMin: 300,
+		ContentGlobalRateBurst:  50,
+		ContentGlobalMaxHour:    300,
+		UserRatePerMin:          60,
+		UserRateBurst:           20,
+		AnonRatePerMin:          60,
+		AnonRateBurst:           20,
+		AnonMaxHour:             100,
+		FeedMaxConcurrency:      2,
+		ContentMaxConcurrency:   1,
+		Feeds:                   feedsCfg,
+	}
+
+	srv, err := NewWithDependencies(Dependencies{
+		Samples: []samples.Entry{{
+			Slug:             "sample-one",
+			ID:               "samples/sample-one",
+			Title:            "Sample Book",
+			ByteSizeEstimate: len(sampleBytes),
+			ArchiveBytes:     sampleBytes,
+		}},
+		WorkerJS:             []byte("export const v=1;"),
+		Config:               cfg,
+		Cache:                diskCache,
+		NavTokens:            navTokens,
+		Upstream:             upstream.NewTestClient(&mockTLSRoundTripper{tlsSrv: tlsSrv}, upstream.Options{}),
+		UserLimiter:          limiter.NewUserLimiter(cfg.UserRatePerMin, cfg.UserRateBurst, clock),
+		AnonLimiter:          limiter.NewGlobalLimiter(cfg.AnonRatePerMin, cfg.AnonRateBurst, cfg.AnonMaxHour, clock),
+		FeedGlobalLimiter:    limiter.NewGlobalLimiter(cfg.FeedGlobalRatePerMin, cfg.FeedGlobalRateBurst, cfg.FeedGlobalMaxHour, clock),
+		ContentGlobalLimiter: limiter.NewGlobalLimiter(cfg.ContentGlobalRatePerMin, cfg.ContentGlobalRateBurst, cfg.ContentGlobalMaxHour, clock),
+		FeedSem:              feedSem,
+		ContentSem:           contentSem,
+		Logger:               logger,
+		Now:                  clock,
+		BootBackoff:          func(int) time.Duration { return 5 * time.Millisecond },
+	})
+	if err != nil {
+		t.Fatalf("NewWithDependencies: %v", err)
+	}
+	return &opds2TestEnv{
+		srv:       srv,
+		diskCache: diskCache,
+		navTokens: navTokens,
+		logBuf:    &logBuf,
+		clockMu:   &clockMu,
+		now:       &now,
+		hits:      hits,
+	}
+}
+
+func (e *opds2TestEnv) advance(d time.Duration) {
+	e.clockMu.Lock()
+	*e.now = e.now.Add(d)
+	e.clockMu.Unlock()
+}
+
+func TestOPDS2BootWarmColdSearchAndDeduplication(t *testing.T) {
+	var cat2RetryCalls atomic.Int32
+	feedsCfg := []config.FeedConfig{
+		{
+			ID:             "cat1",
+			Title:          "Catalog One",
+			Format:         config.FormatOPDS2,
+			FeedURL:        "https://cat.example/root1.json",
+			AllowedHosts:   []string{"cat.example"},
+			AllowedHostSet: map[string]struct{}{"cat.example": {}},
+		},
+		{
+			ID:             "cat1-dup",
+			Title:          "Catalog Duplicate Search",
+			Format:         config.FormatOPDS2,
+			FeedURL:        "https://cat.example/root-dup.json",
+			AllowedHosts:   []string{"cat.example"},
+			AllowedHostSet: map[string]struct{}{"cat.example": {}},
+		},
+		{
+			ID:             "cat-flaky",
+			Title:          "Catalog Flaky",
+			Format:         config.FormatOPDS2,
+			FeedURL:        "https://flaky.example/root.json",
+			AllowedHosts:   []string{"flaky.example"},
+			AllowedHostSet: map[string]struct{}{"flaky.example": {}},
+		},
+	}
+
+	env := newOPDS2TestEnv(t, feedsCfg, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/root1.json", "/root-dup.json":
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{"metadata":{"title":"Cat1"},"links":[{"rel":"search","href":"https://cat.example/search{?query,author_name}","type":"application/opds+json","templated":true}]}`))
+		case "/root.json":
+			n := cat2RetryCalls.Add(1)
+			if n <= 3 {
+				http.Error(w, "temporary outage", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{"metadata":{"title":"Recovered"}}`))
+		case "/search":
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{"metadata":{"title":"Results"},"publications":[{"metadata":{"title":"Search Hit"},"links":[{"rel":"http://opds-spec.org/acquisition/open-access","href":"https://cat.example/hit.epub","type":"application/epub+zip"}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// 1. Before boot warm completes, cold browse emits private, no-cache.
+	preRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(preRec, httptest.NewRequest(http.MethodGet, "/v1/browse", nil))
+	if preRec.Code != http.StatusOK || preRec.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("expected private, no-cache before warm, got %d %q", preRec.Code, preRec.Header().Get("Cache-Control"))
+	}
+
+	// 2. Cold search when cat1 root missing returns 503 Retry-After: 5 and warms root in background.
+	coldSearch := httptest.NewRecorder()
+	env.srv.ServeHTTP(coldSearch, httptest.NewRequest(http.MethodGet, "/v1/search?q=austen&scope=cat1", nil))
+	if coldSearch.Code != http.StatusServiceUnavailable || coldSearch.Header().Get("Retry-After") != "5" {
+		t.Fatalf("expected 503 Retry-After: 5 on cold unwarmed search, got %d retry=%q", coldSearch.Code, coldSearch.Header().Get("Retry-After"))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if entry := env.srv.getOrLoadRootDesc("cat1"); entry.state == rootDescSearchable {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	warmSearch := httptest.NewRecorder()
+	env.srv.ServeHTTP(warmSearch, httptest.NewRequest(http.MethodGet, "/v1/search?q=austen&scope=cat1", nil))
+	if warmSearch.Code != http.StatusOK {
+		t.Fatalf("expected 200 after background root warm, got %d %s", warmSearch.Code, warmSearch.Body.String())
+	}
+
+	// 3. Boot warm runs flaky retries (3 attempts), deduplicates cat1 & cat1-dup scopes, and sets max-age=30 when flaky stayed unloaded.
+	env.srv.StartBootWarm()
+	deadline = time.Now().Add(2 * time.Second)
+	for !env.srv.bootWarmDone.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !env.srv.bootWarmDone.Load() {
+		t.Fatalf("bootWarmDone never became true")
+	}
+	if got := cat2RetryCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 attempts (initial + 2 retries) for flaky host, got %d", got)
+	}
+
+	rootRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rootRec, httptest.NewRequest(http.MethodGet, "/v1/browse", nil))
+	if rootRec.Header().Get("Cache-Control") != "private, max-age=30" {
+		t.Fatalf("expected max-age=30 while flaky stayed unloaded, got %q", rootRec.Header().Get("Cache-Control"))
+	}
+	var rootResp BrowseResponse
+	if err := json.Unmarshal(rootRec.Body.Bytes(), &rootResp); err != nil {
+		t.Fatalf("unmarshal root browse: %v", err)
+	}
+	if rootResp.Search == nil || !rootResp.Search.Supported || len(rootResp.Search.Scopes) != 1 || rootResp.Search.Scopes[0].ID != "cat1" {
+		t.Fatalf("expected deduplicated scopes [cat1], got %+v", rootResp.Search)
+	}
+
+	// 4. Warm restart: new Server sharing diskCache loads cat1 cleanly with ZERO upstream requests.
+	hitsBeforeRestart := env.hits["/root1.json"]
+	srv2, err := NewWithDependencies(Dependencies{
+		Samples:     env.srv.samplesList,
+		WorkerJS:    []byte("export const v=1;"),
+		Config:      config.Config{EnableFeeds: true, FeedFreshTTL: time.Hour, Feeds: feedsCfg[:2]},
+		Cache:       env.diskCache,
+		Upstream:    env.srv.upstream,
+		FeedSem:     env.srv.feedSem,
+		Logger:      env.srv.logger,
+		Now:         func() time.Time { return *env.now },
+		BootBackoff: func(int) time.Duration { return time.Millisecond },
+	})
+	if err != nil {
+		t.Fatalf("NewWithDependencies srv2: %v", err)
+	}
+	srv2.StartBootWarm()
+	deadline = time.Now().Add(2 * time.Second)
+	for !srv2.bootWarmDone.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if env.hits["/root1.json"] != hitsBeforeRestart {
+		t.Fatalf("warm restart hit upstream /root1.json: before=%d after=%d", hitsBeforeRestart, env.hits["/root1.json"])
+	}
+	r2 := httptest.NewRecorder()
+	srv2.ServeHTTP(r2, httptest.NewRequest(http.MethodGet, "/v1/browse", nil))
+	if r2.Header().Get("Cache-Control") != "private, max-age=300" {
+		t.Fatalf("expected max-age=300 when all feeds cached, got %q", r2.Header().Get("Cache-Control"))
+	}
+}
+
+func TestOPDS2BrowseInlineGroupsRecoveryAndContent(t *testing.T) {
+	feedsCfg := []config.FeedConfig{
+		{
+			ID:             "cat",
+			Title:          "Catalog",
+			Format:         config.FormatOPDS2,
+			FeedURL:        "https://cat.example/root.json",
+			AllowedHosts:   []string{"cat.example", "cdn.example"},
+			AllowedHostSet: map[string]struct{}{"cat.example": {}, "cdn.example": {}},
+		},
+	}
+
+	env := newOPDS2TestEnv(t, feedsCfg, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path + "?" + r.URL.RawQuery {
+		case "/root.json?":
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{
+				"metadata":{"title":"Catalog"},
+				"links":[{"rel":"next","href":"/root.json?page=2","type":"application/opds+json"}],
+				"navigation":[{"title":"Sub Nav","href":"/subnav.json","type":"application/opds+json"}],
+				"groups":[
+					{
+						"metadata":{"title":"Inline Sec"},
+						"publications":[{"metadata":{"title":"Inline EPUB"},"links":[{"rel":"http://opds-spec.org/acquisition/open-access","href":"https://cdn.example/inline.epub","type":"application/epub+zip"}]}]
+					}
+				]
+			}`))
+		case "/root.json?page=2":
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{
+				"metadata":{"title":"Page 2"},
+				"links":[{"rel":"next","href":"/root.json?page=3","type":"application/opds+json"}],
+				"publications":[]
+			}`))
+		case "/subnav.json?":
+			if r.Header.Get("If-None-Match") == `"sub-v1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"sub-v1"`)
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{"metadata":{"title":"Sub Nav Page"},"publications":[]}`))
+		case "/inline.epub?":
+			w.Header().Set("Content-Type", "application/epub+zip")
+			mustWriteHTTP(t, w, []byte("PK\x03\x04opds2-inline-epub"))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// 1. Browse root + inline group + cursor page 2 (empty nodes + preserved nextCursor).
+	recRoot := httptest.NewRecorder()
+	env.srv.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/v1/browse?node=cat", nil))
+	if recRoot.Code != http.StatusOK {
+		t.Fatalf("root browse = %d %s", recRoot.Code, recRoot.Body.String())
+	}
+	var rootPage BrowseResponse
+	if err := json.Unmarshal(recRoot.Body.Bytes(), &rootPage); err != nil {
+		t.Fatalf("unmarshal rootPage: %v", err)
+	}
+	if len(rootPage.Nodes) != 2 || rootPage.Nodes[1].ID != "g/cat/root/0" || rootPage.NextCursor == "" {
+		t.Fatalf("unexpected OPDS2 root page: %+v", rootPage)
+	}
+
+	recGrp := httptest.NewRecorder()
+	env.srv.ServeHTTP(recGrp, httptest.NewRequest(http.MethodGet, "/v1/browse?node=g/cat/root/0", nil))
+	if recGrp.Code != http.StatusOK {
+		t.Fatalf("inline group = %d %s", recGrp.Code, recGrp.Body.String())
+	}
+	var grpPage BrowseResponse
+	if err := json.Unmarshal(recGrp.Body.Bytes(), &grpPage); err != nil || len(grpPage.Nodes) != 1 {
+		t.Fatalf("unexpected inline group response: %+v err=%v", grpPage, err)
+	}
+
+	// Download OPDS 2.0 EPUB from inline group item.
+	dlRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/v1/content/"+grpPage.Nodes[0].WorkID, nil))
+	if dlRec.Code != http.StatusOK || dlRec.Body.String() != "PK\x03\x04opds2-inline-epub" {
+		t.Fatalf("content OPDS2 = %d %q", dlRec.Code, dlRec.Body.String())
+	}
+
+	// Cursor page 2 has empty nodes[] and non-empty nextCursor, and leaves root intact!
+	recP2 := httptest.NewRecorder()
+	env.srv.ServeHTTP(recP2, httptest.NewRequest(http.MethodGet, "/v1/browse?node=cat&cursor="+url.QueryEscape(rootPage.NextCursor), nil))
+	if recP2.Code != http.StatusOK {
+		t.Fatalf("cursor p2 = %d %s", recP2.Code, recP2.Body.String())
+	}
+	var p2Resp BrowseResponse
+	if err := json.Unmarshal(recP2.Body.Bytes(), &p2Resp); err != nil || p2Resp.Nodes == nil || len(p2Resp.Nodes) != 0 || p2Resp.NextCursor == "" {
+		t.Fatalf("expected empty nodes[] + preserved nextCursor on p2, got %+v", p2Resp)
+	}
+
+	// 2. O(1) disk token recovery on NavTokenLRU miss + 304 revalidation when stale.
+	subToken := rootPage.Nodes[0].ID
+	recSub1 := httptest.NewRecorder()
+	env.srv.ServeHTTP(recSub1, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(subToken), nil))
+	if recSub1.Code != http.StatusOK {
+		t.Fatalf("sub1 = %d", recSub1.Code)
+	}
+	// Replace NavTokenLRU to simulate process restart / eviction.
+	env.srv.navTokens = cache.NewNavTokenLRU()
+	hitsBefore := env.hits["/subnav.json"]
+	recSub2 := httptest.NewRecorder()
+	env.srv.ServeHTTP(recSub2, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(subToken), nil))
+	if recSub2.Code != http.StatusOK || env.hits["/subnav.json"] != hitsBefore {
+		t.Fatalf("expected fresh O(1) disk hit without upstream call: code=%d hits=%d vs %d", recSub2.Code, env.hits["/subnav.json"], hitsBefore)
+	}
+	// Wipe NavTokenLRU again and advance past TTL -> stale disk recovery uses persisted CanonicalURL -> 304!
+	env.srv.navTokens = cache.NewNavTokenLRU()
+	env.advance(2 * time.Hour)
+	recSub3 := httptest.NewRecorder()
+	env.srv.ServeHTTP(recSub3, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(subToken), nil))
+	if recSub3.Code != http.StatusOK || env.hits["/subnav.json"] != hitsBefore+1 {
+		t.Fatalf("expected stale CanonicalURL 304 revalidation, code=%d hits=%d", recSub3.Code, env.hits["/subnav.json"])
+	}
+
+	// Evicted non-cached token returns 410 browse_token_expired.
+	missingTok := "n/cat/" + strings.Repeat("f", 22)
+	recMissing := httptest.NewRecorder()
+	env.srv.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+missingTok, nil))
+	if recMissing.Code != http.StatusGone || !strings.Contains(recMissing.Body.String(), "browse_token_expired") {
+		t.Fatalf("expected 410 browse_token_expired, got %d %s", recMissing.Code, recMissing.Body.String())
+	}
+
+	// Legacy page with empty CanonicalURL expired after TTL returns 410 browse_token_expired.
+	legacyHash := strings.Repeat("e", 22)
+	if _, err := env.diskCache.PutBrowse("cat", "n_"+legacyHash, feeds.ParsedPage{SchemaVersion: 1}, "", ""); err != nil {
+		t.Fatalf("PutBrowse legacy: %v", err)
+	}
+	env.advance(2 * time.Hour)
+	recLegacy := httptest.NewRecorder()
+	env.srv.ServeHTTP(recLegacy, httptest.NewRequest(http.MethodGet, "/v1/browse?node=n/cat/"+legacyHash, nil))
+	if recLegacy.Code != http.StatusGone || !strings.Contains(recLegacy.Body.String(), "browse_token_expired") {
+		t.Fatalf("expected 410 on stale legacy page without CanonicalURL, got %d %s", recLegacy.Code, recLegacy.Body.String())
+	}
+
+	// Bad cursor on inline group rejected with 400; out-of-range group rejected with 410.
+	badCur := httptest.NewRecorder()
+	env.srv.ServeHTTP(badCur, httptest.NewRequest(http.MethodGet, "/v1/browse?node=g/cat/root/0&cursor=n/cat/"+strings.Repeat("a", 22), nil))
+	if badCur.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on cursor with inline group, got %d", badCur.Code)
+	}
+	badGrp := httptest.NewRecorder()
+	env.srv.ServeHTTP(badGrp, httptest.NewRequest(http.MethodGet, "/v1/browse?node=g/cat/root/99", nil))
+	if badGrp.Code != http.StatusGone {
+		t.Fatalf("expected 410 on missing inline group idx, got %d", badGrp.Code)
+	}
+}
+
+func TestOPDS2ScopedSearchFacetsCooldownAndObsLogging(t *testing.T) {
+	var upstreamMode atomic.Int32 // 0=ok, 1=429 retry=20, 2=503 date, 3=ok after probe
+	feedsCfg := []config.FeedConfig{
+		{
+			ID:             "cat",
+			Title:          "Catalog",
+			Format:         config.FormatOPDS2,
+			FeedURL:        "https://cat.example/root.json",
+			AllowedHosts:   []string{"cat.example"},
+			AllowedHostSet: map[string]struct{}{"cat.example": {}},
+		},
+		{
+			ID:             "searchless",
+			Title:          "Browse Only",
+			Format:         config.FormatOPDS2,
+			FeedURL:        "https://cat.example/browse-only.json",
+			AllowedHosts:   []string{"cat.example"},
+			AllowedHostSet: map[string]struct{}{"cat.example": {}},
+		},
+	}
+
+	env := newOPDS2TestEnv(t, feedsCfg, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/root.json":
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{
+				"metadata":{"title":"Cat"},
+				"links":[{"rel":"search","href":"/search{?query,author_name}","type":"application/opds+json","templated":true}],
+				"navigation":[{"title":"Blocked Host","href":"https://evil.example/x.json","type":"application/opds+json"}]
+			}`))
+		case "/browse-only.json":
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{"metadata":{"title":"No Search"}}`))
+		case "/search":
+			switch upstreamMode.Load() {
+			case 1:
+				w.Header().Set("Retry-After", "20")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{
+				"metadata":{"title":"Search Results"},
+				"publications":[{"metadata":{"title":"Emma"},"links":[{"rel":"http://opds-spec.org/acquisition/open-access","href":"https://cat.example/emma.epub","type":"application/epub+zip"}]}],
+				"facets":[{"metadata":{"title":"Sort By"},"links":[{"title":"Title","href":"/search?author_name=Austen&sort=title","type":"application/opds+json","properties":{"numberOfItems":5,"active":true}}]}]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// Warm roots with X-Request-ID header so blocked evil.example logs request_id.
+	warmReq := httptest.NewRequest(http.MethodGet, "/v1/browse?node=cat", nil)
+	warmReq.Header.Set("X-Request-ID", "req-ssrf-77")
+	env.srv.ServeHTTP(httptest.NewRecorder(), warmReq)
+	env.srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/browse?node=searchless", nil))
+
+	// Explicit searchless scope rejected 400; invalid/colliding fields rejected 400.
+	badCases := []string{
+		"/v1/search?q=Sample&scope=searchless",
+		"/v1/search?q=Sample&scope=cat&field_unknown=1",
+		"/v1/search?q=Sample&scope=cat&field_query=dup",
+		"/v1/search?scope=cat&field_author_name=" + strings.Repeat("x", 257),
+		"/v1/search?q=&scope=cat",
+	}
+	for _, target := range badCases {
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %q = %d, want 400", target, rec.Code)
+		}
+	}
+
+	// Filter-only scoped search (q=="") excludes Samples ("Sample Book"), returns facets, and facet navigation works!
+	fRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(fRec, httptest.NewRequest(http.MethodGet, "/v1/search?scope=cat&field_author_name=Austen", nil))
+	if fRec.Code != http.StatusOK {
+		t.Fatalf("filter-only search = %d %s", fRec.Code, fRec.Body.String())
+	}
+	var fResp BrowseResponse
+	if err := json.Unmarshal(fRec.Body.Bytes(), &fResp); err != nil {
+		t.Fatalf("unmarshal filter search: %v", err)
+	}
+	if len(fResp.Nodes) != 1 || fResp.Nodes[0].Title != "Emma" || len(fResp.Facets) != 1 || len(fResp.Facets[0].Options) != 1 {
+		t.Fatalf("unexpected scoped search response: %+v", fResp)
+	}
+	facetRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(facetRec, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(fResp.Facets[0].Options[0].ID), nil))
+	if facetRec.Code != http.StatusOK {
+		t.Fatalf("facet follow = %d %s", facetRec.Code, facetRec.Body.String())
+	}
+
+	// Upstream 429 triggers 20s cooldown: initial cold miss returns 429, active cooldown fast-fails without hitting upstream.
+	upstreamMode.Store(1)
+	hitsBefore := env.hits["/search?query=throttle"]
+	t1 := httptest.NewRecorder()
+	env.srv.ServeHTTP(t1, httptest.NewRequest(http.MethodGet, "/v1/search?q=throttle&scope=cat", nil))
+	if t1.Code != http.StatusTooManyRequests || t1.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 Retry-After on cold upstream 429, got %d retry=%q", t1.Code, t1.Header().Get("Retry-After"))
+	}
+	t2 := httptest.NewRecorder()
+	env.srv.ServeHTTP(t2, httptest.NewRequest(http.MethodGet, "/v1/search?q=throttle2&scope=cat", nil))
+	if t2.Code != http.StatusTooManyRequests || env.hits["/search?query=throttle2"] != 0 || env.hits["/search?query=throttle"] != hitsBefore+1 {
+		t.Fatalf("expected active cooldown fast-fail with zero upstream hit, code=%d hits=%d", t2.Code, env.hits["/search?query=throttle2"])
+	}
+
+	// Advance past 20s cooldown, recover via half-open probe cleanly.
+	env.advance(25 * time.Second)
+	upstreamMode.Store(0)
+	tRecov := httptest.NewRecorder()
+	env.srv.ServeHTTP(tRecov, httptest.NewRequest(http.MethodGet, "/v1/search?q=throttle&scope=cat", nil))
+	if tRecov.Code != http.StatusOK {
+		t.Fatalf("expected recovery after cooldown, got %d %s", tRecov.Code, tRecov.Body.String())
+	}
+
+	// Assert structured logs contain ERROR ssrf_blocked with alert=true & request_id, and WARN upstream_throttled.
+	logs := env.logBuf.String()
+	if !strings.Contains(logs, `"alert":true`) || !strings.Contains(logs, `"alert_event":"ssrf_blocked"`) || !strings.Contains(logs, `"request_id":"req-ssrf-77"`) {
+		t.Fatalf("missing expected ssrf_blocked alert log in:\n%s", logs)
+	}
+	if !strings.Contains(logs, `"event":"upstream_throttled"`) || !strings.Contains(logs, `"level":"WARN"`) {
+		t.Fatalf("missing expected upstream_throttled warn log in:\n%s", logs)
+	}
+
+	// Verify /cache file cleanup assertion works on os.Stat too (sanity check).
+	if _, err := os.Stat(filepath.Join(env.srv.cfg.CacheDir, "feeds", "browse", "cat", "root.dat.gz")); err != nil {
+		t.Fatalf("expected cached root file: %v", err)
+	}
+}
+
+func TestHalfOpenProbeConcurrencyRateLimitAndSearchlessFallback(t *testing.T) {
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var phase atomic.Int32 // 0=503, 1=blocking half-open probe -> 200
+
+	feedsCfg := []config.FeedConfig{
+		{
+			ID:             "cat",
+			Title:          "Catalog",
+			Format:         config.FormatOPDS2,
+			FeedURL:        "https://cat.example/root.json",
+			AllowedHosts:   []string{"cat.example"},
+			AllowedHostSet: map[string]struct{}{"cat.example": {}},
+		},
+	}
+
+	env := newOPDS2TestEnv(t, feedsCfg, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/root.json":
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{"metadata":{"title":"Searchless Root"},"navigation":[{"title":"A","href":"/a.json","type":"application/opds+json"}]}`))
+		case "/a.json":
+			switch phase.Load() {
+			case 0:
+				w.Header().Set("Retry-After", "10")
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 1:
+				close(probeEntered)
+				<-releaseProbe
+				w.Header().Set("Content-Type", "application/opds+json")
+				mustWriteHTTP(t, w, []byte(`{"metadata":{"title":"Recovered A"}}`))
+			}
+		case "/b.json":
+			w.Header().Set("Content-Type", "application/opds+json")
+			mustWriteHTTP(t, w, []byte(`{"metadata":{"title":"Waiter B"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// Seed root + register /b.json nav token.
+	recRoot := httptest.NewRecorder()
+	env.srv.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/v1/browse?node=cat", nil))
+	var rootResp BrowseResponse
+	if err := json.Unmarshal(recRoot.Body.Bytes(), &rootResp); err != nil || len(rootResp.Nodes) != 1 {
+		t.Fatalf("root browse = %d err=%v", recRoot.Code, err)
+	}
+	aToken := rootResp.Nodes[0].ID
+	bToken := "n/cat/" + feeds.Sha256Hex("https://cat.example/b.json")[:22]
+	env.navTokens.PutBatch("cat", []feeds.NavLink{{Token: bToken, Kind: "page", CanonicalURL: "https://cat.example/b.json"}}, *env.now, time.Hour)
+
+	// Searchless-only OPDS 2.0 unscoped search falls back to local Samples!
+	uSearch := httptest.NewRecorder()
+	env.srv.ServeHTTP(uSearch, httptest.NewRequest(http.MethodGet, "/v1/search?q=Sample", nil))
+	if uSearch.Code != http.StatusOK || !strings.Contains(uSearch.Body.String(), "samples/sample-one") {
+		t.Fatalf("expected unscoped searchless fallback to Samples, got %d %s", uSearch.Code, uSearch.Body.String())
+	}
+
+	// Trigger 503 cooldown on cat.example, then advance past 10s cooldown.
+	r503 := httptest.NewRecorder()
+	env.srv.ServeHTTP(r503, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(aToken), nil))
+	if r503.Code != http.StatusServiceUnavailable || r503.Header().Get("Retry-After") != "10" {
+		t.Fatalf("expected 503 Retry-After: 10, got %d retry=%q", r503.Code, r503.Header().Get("Retry-After"))
+	}
+	env.advance(11 * time.Second)
+	phase.Store(1)
+
+	// Launch half-open probe for aToken, wait until inside upstream, then issue bToken waiter -> must get 503 Retry-After: 5 immediately!
+	probeDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(aToken), nil))
+		probeDone <- rec.Code
+	}()
+	select {
+	case <-probeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("half-open probe did not enter upstream")
+	}
+
+	waiter := httptest.NewRecorder()
+	env.srv.ServeHTTP(waiter, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(bToken), nil))
+	if waiter.Code != http.StatusServiceUnavailable || waiter.Header().Get("Retry-After") != "5" {
+		t.Fatalf("expected concurrent waiter 503 Retry-After: 5 during half-open probe, got %d retry=%q", waiter.Code, waiter.Header().Get("Retry-After"))
+	}
+
+	close(releaseProbe)
+	if code := <-probeDone; code != http.StatusOK {
+		t.Fatalf("expected half-open probe 200, got %d", code)
+	}
+
+	// Exhaust anonLimiter to assert upstream_rate_limited log, and test semaphore timeout log.
+	env.srv.anonLimiter = limiter.NewGlobalLimiter(1, 1, 1, func() time.Time { return *env.now })
+	env.srv.anonLimiter.Allow() // consume the 1 burst
+	cToken := "n/cat/" + feeds.Sha256Hex("https://cat.example/c.json")[:22]
+	env.navTokens.PutBatch("cat", []feeds.NavLink{{Token: cToken, Kind: "page", CanonicalURL: "https://cat.example/c.json"}}, *env.now, time.Hour)
+	rlRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rlRec, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(cToken), nil))
+	if rlRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on exhausted anonLimiter, got %d", rlRec.Code)
+	}
+
+	ctxTO, cancelTO := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancelTO()
+	sem1, err := limiter.NewSemaphore(1)
+	if err != nil {
+		t.Fatalf("NewSemaphore: %v", err)
+	}
+	if err := sem1.Acquire(context.Background()); err != nil {
+		t.Fatalf("sem1.Acquire: %v", err)
+	}
+	if err := acquireUpstreamSlotAndQuotaWithObs(ctxTO, env.srv.logger, sem1, nil, "feed_global", "feed_concurrency", "/v1/browse", "rate"); err == nil {
+		t.Fatalf("expected semaphore acquisition timeout")
+	}
+	sem1.Release()
+
+	logs := env.logBuf.String()
+	if !strings.Contains(logs, `"event":"upstream_rate_limited"`) || !strings.Contains(logs, `"limiter":"anon"`) || !strings.Contains(logs, `"limit_kind":"hourly_cap"`) {
+		t.Fatalf("missing anon upstream_rate_limited log in:\n%s", logs)
+	}
+	if !strings.Contains(logs, `"event":"upstream_concurrency_timeout"`) || !strings.Contains(logs, `"limiter":"feed_concurrency"`) {
+		t.Fatalf("missing upstream_concurrency_timeout log in:\n%s", logs)
 	}
 }

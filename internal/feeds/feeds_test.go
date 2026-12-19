@@ -1,8 +1,10 @@
 package feeds
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -153,5 +155,175 @@ func TestParseGenericAtomAndRSSAndSlice(t *testing.T) {
 	pOOB, nextOOB := SliceGenericPage(many, 100)
 	if pOOB == nil || len(pOOB) != 0 || nextOOB != "" {
 		t.Fatalf("slice past end = (%#v, %q), want non-nil empty slice", pOOB, nextOOB)
+	}
+}
+
+func TestParseOPDS2PageBrowseSearchFacetsAndBudgets(t *testing.T) {
+	allowed := map[string]struct{}{
+		"catalog.example": {},
+		"cdn.example":     {},
+	}
+
+	raw := []byte(`{
+		"metadata": {"title": "Catalog"},
+		"links": [
+			{"rel": "search", "href": "/search{?query,author}", "type": "application/opds+json", "templated": true},
+			{"rel": "next", "href": "https://catalog.example/opds?page=2", "type": "application/opds+json"}
+		],
+		"navigation": [
+			{"title": "Popular", "href": "/popular.json", "type": "application/opds+json"},
+			{"title": "HTML Skip", "href": "/about.html", "type": "text/html"},
+			{"title": "Evil Skip", "href": "https://evil.example/x.json", "type": "application/json"}
+		],
+		"groups": [
+			{
+				"metadata": {"title": "Remote Self Takes Precedence"},
+				"links": [{"rel": "self", "href": "/collections/featured.json", "type": "application/opds+json"}],
+				"navigation": [{"title": "Inline Ignored", "href": "/ignored.json", "type": "application/opds+json"}]
+			},
+			{
+				"metadata": {"title": "Inline Picks"},
+				"navigation": [{"title": "Sub Nav", "href": "/subnav.json", "type": "application/opds+json"}],
+				"publications": [
+					{
+						"metadata": {"title": "Inline Book", "author": "Author A", "language": "en_US"},
+						"links": [
+							{"rel": "http://opds-spec.org/acquisition/borrow", "href": "https://cdn.example/borrow.epub", "type": "application/epub+zip"},
+							{"rel": "http://opds-spec.org/acquisition/open-access", "href": "https://cdn.example/inline.epub", "type": "application/epub+zip"}
+						]
+					}
+				]
+			},
+			{
+				"metadata": {"title": "Empty Inline Omitted"},
+				"publications": [
+					{
+						"metadata": {"title": "Paid Book"},
+						"links": [
+							{"rel": "http://opds-spec.org/acquisition/open-access", "href": "https://cdn.example/paid.epub", "type": "application/epub+zip", "properties": {"price": {"value": 9.99}}},
+							{"rel": "http://opds-spec.org/acquisition", "href": "https://cdn.example/indirect.epub", "type": "application/epub+zip", "properties": {"indirectAcquisition": [{"type": "text/html"}]}},
+							{"rel": "http://opds-spec.org/acquisition", "href": "https://cdn.example/unavail.epub", "type": "application/epub+zip", "properties": {"availability": {"state": "unavailable"}}}
+						]
+					}
+				]
+			}
+		],
+		"publications": [
+			{
+				"metadata": {"title": "Top Book", "author": ["A1", {"name": "A2"}]},
+				"links": [
+					{"rel": "enclosure", "href": "https://cdn.example/top_advanced.epub", "type": "application/epub+zip"},
+					{"rel": "http://opds-spec.org/acquisition", "href": "https://cdn.example/top.epub", "type": "application/epub+zip"}
+				]
+			}
+		],
+		"facets": [
+			{
+				"metadata": {"title": "Language"},
+				"links": [
+					{"rel": "self", "title": "English", "href": "https://catalog.example/opds?lang=en", "type": "application/opds+json", "properties": {"numberOfItems": 42}},
+					{"title": "French", "href": "https://catalog.example/opds?lang=fr", "type": "application/json", "properties": {"active": true}}
+				]
+			}
+		]
+	}`)
+
+	page, dropped, err := ParseOPDS2Page("cat1", "https://catalog.example/opds", "root", raw, allowed)
+	if err != nil {
+		t.Fatalf("ParseOPDS2Page browse: %v", err)
+	}
+	if dropped["evil.example"] != 1 {
+		t.Fatalf("expected evil.example dropped count=1, got %v", dropped)
+	}
+	if page.Search == nil || page.Search.QueryParam != "query" || len(page.Search.Fields) != 1 || page.Search.Fields[0].Name != "author" {
+		t.Fatalf("unexpected Search descriptor: %+v", page.Search)
+	}
+	if !strings.HasPrefix(page.NextCursor, "n/cat1/") || len(page.NextCursor) != 29 {
+		t.Fatalf("unexpected NextCursor %q", page.NextCursor)
+	}
+	// Expect 4 top nodes: Popular (n/...), Remote Self (n/...), Inline Picks (g/cat1/root/0), Top Book (cat1/...).
+	if len(page.Nodes) != 4 {
+		t.Fatalf("expected 4 browse nodes, got %d: %+v", len(page.Nodes), page.Nodes)
+	}
+	if page.Nodes[1].ID != "n/cat1/"+Sha256Hex("https://catalog.example/collections/featured.json")[:22] {
+		t.Fatalf("expected remote self group precedence, got %+v", page.Nodes[1])
+	}
+	if page.Nodes[2].ID != "g/cat1/root/0" || len(page.InlineGroups) != 1 || len(page.InlineGroups[0]) != 2 {
+		t.Fatalf("unexpected inline groups: node=%+v groups=%+v", page.Nodes[2], page.InlineGroups)
+	}
+	// Both inline EPUB and top-level EPUB must appear in page.Items for /v1/content resolution.
+	if len(page.Items) != 2 {
+		t.Fatalf("expected 2 FeedItems (inline + top), got %+v", page.Items)
+	}
+	if page.Items[0].DirectEPUBURL != "https://cdn.example/inline.epub" || page.Items[1].DirectEPUBURL != "https://cdn.example/top.epub" {
+		t.Fatalf("unexpected ranked EPUB URLs: %+v", page.Items)
+	}
+	if len(page.Facets) != 1 || len(page.Facets[0].Options) != 2 || *page.Facets[0].Options[0].Count != 42 || !*page.Facets[0].Options[0].Active || !*page.Facets[0].Options[1].Active {
+		t.Fatalf("unexpected facets: %+v", page.Facets)
+	}
+
+	// Search mode flattens inline groups directly into Nodes (no g/ synthetic nodes).
+	searchPage, _, err := ParseOPDS2Page("cat1", "https://catalog.example/search?query=test", "", raw, allowed)
+	if err != nil {
+		t.Fatalf("ParseOPDS2Page search: %v", err)
+	}
+	if len(searchPage.InlineGroups) != 0 {
+		t.Fatalf("expected empty InlineGroups in search mode, got %+v", searchPage.InlineGroups)
+	}
+	for _, n := range searchPage.Nodes {
+		if strings.HasPrefix(n.ID, "g/") {
+			t.Fatalf("unexpected g/ token in search mode: %+v", n)
+		}
+	}
+	if len(searchPage.Nodes) != 5 {
+		t.Fatalf("expected 5 flattened nodes in search mode, got %d", len(searchPage.Nodes))
+	}
+
+	// Disallowed search template host is logged (dropped) and Search omitted without failing the page.
+	badSearchRaw := []byte(`{
+		"metadata": {"title": "Catalog"},
+		"links": [
+			{"rel": "search", "href": "https://evil.example/search{?query}", "type": "application/opds+json", "templated": true},
+			{"rel": "next", "href": "/next.json", "type": "application/opds+json"}
+		]
+	}`)
+	badSearchPage, badSearchDropped, err := ParseOPDS2Page("cat1", "https://catalog.example/root", "root", badSearchRaw, allowed)
+	if err != nil {
+		t.Fatalf("ParseOPDS2Page disallowed search host failed page: %v", err)
+	}
+	if badSearchPage.Search != nil || badSearchDropped["evil.example"] != 1 || badSearchPage.NextCursor == "" {
+		t.Fatalf("expected omitted Search + preserved NextCursor on empty page, got page=%+v dropped=%v", badSearchPage, badSearchDropped)
+	}
+
+	// Budget enforcement: InlineGroups allocated before top-level publications under 400 total cap.
+	var groupPubs []map[string]any
+	for i := range 250 {
+		groupPubs = append(groupPubs, map[string]any{
+			"metadata": map[string]any{"title": fmt.Sprintf("Inline %d", i)},
+			"links":    []map[string]any{{"rel": opds2OpenAccessRel, "href": fmt.Sprintf("/g%d.epub", i), "type": epubMIME}},
+		})
+	}
+	var topPubs []map[string]any
+	for i := range 250 {
+		topPubs = append(topPubs, map[string]any{
+			"metadata": map[string]any{"title": fmt.Sprintf("Top %d", i)},
+			"links":    []map[string]any{{"rel": opds2OpenAccessRel, "href": fmt.Sprintf("/t%d.epub", i), "type": epubMIME}},
+		})
+	}
+	budgetRaw, err := json.Marshal(map[string]any{
+		"metadata":     map[string]any{"title": "Budget"},
+		"groups":       []map[string]any{{"metadata": map[string]any{"title": "G1"}, "publications": groupPubs}},
+		"publications": topPubs,
+	})
+	if err != nil {
+		t.Fatalf("marshal budget fixture: %v", err)
+	}
+	budgetPage, _, err := ParseOPDS2Page("cat1", "https://catalog.example/budget", "root", budgetRaw, allowed)
+	if err != nil {
+		t.Fatalf("ParseOPDS2Page budget: %v", err)
+	}
+	// G1 takes 1 top node + 200 inline children = 201, leaving 199 for top-level publications -> 200 top Nodes, 200 inline, total=400.
+	if len(budgetPage.Nodes) != 200 || len(budgetPage.InlineGroups[0]) != 200 {
+		t.Fatalf("expected (top=200, inline=200), got (%d, %d)", len(budgetPage.Nodes), len(budgetPage.InlineGroups[0]))
 	}
 }

@@ -28,9 +28,9 @@ const (
 	// BrowseBudgetBytes bounds cached browse feed page storage separately from EPUBs.
 	BrowseBudgetBytes int64 = 8 * 1024 * 1024
 	// ItemIndexBudgetBytes bounds the persistent generic feed item-URL index.
-	ItemIndexBudgetBytes int64 = 8 * 1024 * 1024
+	ItemIndexBudgetBytes int64 = 16 * 1024 * 1024
 	// MaxItemEntriesPerFeed caps stored items per generic feed index file.
-	MaxItemEntriesPerFeed = 2000
+	MaxItemEntriesPerFeed = 8000
 
 	maxFeedDecompressedBytes int64 = 4 * 1024 * 1024
 	maxEPUBSizeBytes         int64 = 50 * 1024 * 1024
@@ -38,8 +38,9 @@ const (
 )
 
 var (
-	segmentRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
-	zipMagic  = []byte{'P', 'K', 0x03, 0x04}
+	errCacheClosed = errors.New("cache is closed")
+	segmentRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+	zipMagic       = []byte{'P', 'K', 0x03, 0x04}
 )
 
 // Options configures disk cache bounds and TTLs.
@@ -79,9 +80,14 @@ type EPUBMeta struct {
 	LastAccessAt time.Time `json:"lastAccessAt"`
 }
 
-// Cache manages isolated disk caches under an os.Root directory handle.
+// Cache manages isolated disk caches under an os.Root directory handle
+// using independent per-partition mutexes (browseMu, itemsMu, epubMu).
+// Normal operations hold at most one partition lock; only Close acquires all
+// three in fixed order (browseMu -> itemsMu -> epubMu).
 type Cache struct {
-	mu          sync.Mutex
+	browseMu    sync.Mutex
+	itemsMu     sync.Mutex
+	epubMu      sync.Mutex
 	root        *os.Root
 	maxBytes    int64
 	inactiveTTL time.Duration
@@ -123,8 +129,13 @@ func New(opts Options) (*Cache, error) {
 
 // Close releases the underlying os.Root file descriptor.
 func (c *Cache) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.browseMu.Lock()
+	defer c.browseMu.Unlock()
+	c.itemsMu.Lock()
+	defer c.itemsMu.Unlock()
+	c.epubMu.Lock()
+	defer c.epubMu.Unlock()
+
 	if c.root == nil {
 		return nil
 	}
@@ -143,9 +154,11 @@ func (c *Cache) GetBrowse(feedID, pageKey string, freshTTL time.Duration) (feeds
 	if !isSafeSegment(feedID) || !isSafeSegment(pageKey) {
 		return feeds.ParsedPage{}, FeedMeta{}, false, false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	c.browseMu.Lock()
+	defer c.browseMu.Unlock()
+	if c.root == nil {
+		return feeds.ParsedPage{}, FeedMeta{}, false, false
+	}
 	return c.getBrowseLocked(feedID, pageKey, freshTTL, true)
 }
 
@@ -178,9 +191,11 @@ func (c *Cache) GetCachedBrowseItemsReadOnly(feedID string) []feeds.FeedItem {
 	if !isSafeSegment(feedID) {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	c.browseMu.Lock()
+	defer c.browseMu.Unlock()
+	if c.root == nil {
+		return nil
+	}
 	page, _, _, ok := c.getBrowseLocked(feedID, "index", time.Hour, false)
 	if !ok {
 		return nil
@@ -202,8 +217,11 @@ func (c *Cache) PutBrowse(feedID, pageKey string, page feeds.ParsedPage, etag, l
 		return FeedMeta{}, err
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.browseMu.Lock()
+	defer c.browseMu.Unlock()
+	if c.root == nil {
+		return FeedMeta{}, errCacheClosed
+	}
 
 	dirRel := path.Join("feeds", "browse", feedID)
 	if err := c.root.MkdirAll(dirRel, 0o755); err != nil {
@@ -234,8 +252,11 @@ func (c *Cache) TouchBrowseConditional(feedID, pageKey, etag, lastModified strin
 	if !isSafeSegment(feedID) || !isSafeSegment(pageKey) {
 		return FeedMeta{}, errors.New("invalid browse cache key")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.browseMu.Lock()
+	defer c.browseMu.Unlock()
+	if c.root == nil {
+		return FeedMeta{}, errCacheClosed
+	}
 
 	metaRel := path.Join("feeds", "browse", feedID, pageKey+".meta.json")
 	meta, err := c.readFeedMetaLocked(metaRel)
@@ -263,29 +284,21 @@ func (c *Cache) UpsertFeedItems(feedID string, items []feeds.FeedItem) error {
 	if !isSafeSegment(feedID) {
 		return errors.New("invalid feed ID")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.itemsMu.Lock()
+	defer c.itemsMu.Unlock()
+	if c.root == nil {
+		return errCacheClosed
+	}
 
 	idxRel := path.Join("feeds", "items", feedID+".json")
 	idx, err := c.readItemIndexLocked(idxRel)
-	if err != nil {
+	existed := err == nil
+	if !existed {
 		idx = itemIndexFile{Entries: make(map[string]ItemIndexEntry)}
 	}
 	now := c.now().UTC()
-	prefix := feedID + "/"
-	for _, it := range items {
-		if it.DirectEPUBURL == "" || !strings.HasPrefix(it.WorkRef, prefix) {
-			continue
-		}
-		itemKey := strings.TrimPrefix(it.WorkRef, prefix)
-		if !isSafeSegment(itemKey) {
-			continue
-		}
-		idx.Entries[itemKey] = ItemIndexEntry{
-			URL:          it.DirectEPUBURL,
-			Title:        it.Title,
-			LastAccessAt: now,
-		}
+	if !mergeFeedItemsLocked(&idx, feedID, items, now) && existed {
+		return nil
 	}
 	trimItemMap(&idx, MaxItemEntriesPerFeed)
 	if err := c.writeJSONAtomicLocked(idxRel, idx); err != nil {
@@ -295,13 +308,43 @@ func (c *Cache) UpsertFeedItems(feedID string, items []feeds.FeedItem) error {
 	return nil
 }
 
+func mergeFeedItemsLocked(idx *itemIndexFile, feedID string, items []feeds.FeedItem, now time.Time) bool {
+	dirty := false
+	prefix := feedID + "/"
+	for _, it := range items {
+		if it.DirectEPUBURL == "" || !strings.HasPrefix(it.WorkRef, prefix) {
+			continue
+		}
+		itemKey := strings.TrimPrefix(it.WorkRef, prefix)
+		if !isSafeSegment(itemKey) {
+			continue
+		}
+		if prev, ok := idx.Entries[itemKey]; ok &&
+			prev.URL == it.DirectEPUBURL &&
+			prev.Title == it.Title &&
+			now.Sub(prev.LastAccessAt) < touchThrottleInterval {
+			continue
+		}
+		idx.Entries[itemKey] = ItemIndexEntry{
+			URL:          it.DirectEPUBURL,
+			Title:        it.Title,
+			LastAccessAt: now,
+		}
+		dirty = true
+	}
+	return dirty
+}
+
 // ResolveFeedItemURL returns the persisted upstream EPUB URL for <feedID>/<itemKey>.
 func (c *Cache) ResolveFeedItemURL(feedID, itemKey string) (string, bool) {
 	if !isSafeSegment(feedID) || !isSafeSegment(itemKey) {
 		return "", false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.itemsMu.Lock()
+	defer c.itemsMu.Unlock()
+	if c.root == nil {
+		return "", false
+	}
 
 	idxRel := path.Join("feeds", "items", feedID+".json")
 	idx, err := c.readItemIndexLocked(idxRel)
@@ -327,8 +370,11 @@ func (c *Cache) CreateTempEPUBFile(subDir string) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.epubMu.Lock()
+	defer c.epubMu.Unlock()
+	if c.root == nil {
+		return nil, "", errCacheClosed
+	}
 
 	if err := c.root.MkdirAll(fullDirRel, 0o755); err != nil {
 		return nil, "", err
@@ -351,8 +397,11 @@ func (c *Cache) OpenReadOnlyTempEPUB(subDir, tmpName string) (*os.File, error) {
 	if err != nil || !isSafeTempName(tmpName) {
 		return nil, errors.New("invalid temp EPUB path")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.epubMu.Lock()
+	defer c.epubMu.Unlock()
+	if c.root == nil {
+		return nil, errCacheClosed
+	}
 
 	return c.root.Open(path.Join(fullDirRel, tmpName))
 }
@@ -363,8 +412,11 @@ func (c *Cache) RemoveTempEPUB(subDir, tmpName string) error {
 	if err != nil || !isSafeTempName(tmpName) {
 		return errors.New("invalid temp EPUB path")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.epubMu.Lock()
+	defer c.epubMu.Unlock()
+	if c.root == nil {
+		return errCacheClosed
+	}
 
 	return c.root.Remove(path.Join(fullDirRel, tmpName))
 }
@@ -379,8 +431,11 @@ func (c *Cache) CommitTempEPUB(subDir, tmpName, finalKey string, f *os.File, met
 		return err
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.epubMu.Lock()
+	defer c.epubMu.Unlock()
+	if c.root == nil {
+		return errCacheClosed
+	}
 
 	now := c.now().UTC()
 	if meta.FetchedAt.IsZero() {
@@ -410,8 +465,11 @@ func (c *Cache) OpenEPUB(subDir, finalKey string) (*os.File, EPUBMeta, bool) {
 	if err != nil || !isSafeSegment(finalKey) {
 		return nil, EPUBMeta{}, false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.epubMu.Lock()
+	defer c.epubMu.Unlock()
+	if c.root == nil {
+		return nil, EPUBMeta{}, false
+	}
 
 	finalRel := path.Join(fullDirRel, finalKey+".epub")
 	metaRel := path.Join(fullDirRel, finalKey+".meta.json")
@@ -440,13 +498,26 @@ func (c *Cache) OpenEPUB(subDir, finalKey string) (*os.File, EPUBMeta, bool) {
 	return f, meta, true
 }
 
-// SweepOrphanTempFiles removes stale *.tmp files older than maxAge across all cache dirs.
+// SweepOrphanTempFiles removes stale *.tmp files older than maxAge across all cache partitions sequentially.
 func (c *Cache) SweepOrphanTempFiles(maxAge time.Duration) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := c.sweepPartitionTempFiles(&c.browseMu, "feeds/browse", maxAge); err != nil {
+		return err
+	}
+	if err := c.sweepPartitionTempFiles(&c.itemsMu, "feeds/items", maxAge); err != nil {
+		return err
+	}
+	return c.sweepPartitionTempFiles(&c.epubMu, "epubs", maxAge)
+}
+
+func (c *Cache) sweepPartitionTempFiles(mu *sync.Mutex, treeRel string, maxAge time.Duration) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if c.root == nil {
+		return nil
+	}
 
 	now := c.now().UTC()
-	return fs.WalkDir(c.root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+	return fs.WalkDir(c.root.FS(), treeRel, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, fs.ErrNotExist) {
 				return nil
@@ -467,14 +538,25 @@ func (c *Cache) SweepOrphanTempFiles(maxAge time.Duration) error {
 	})
 }
 
-// Prune enforces configured EPUB maxBytes and inactiveTTL bounds.
+// Prune enforces configured partition budgets sequentially across browse, items, and epubs.
 func (c *Cache) Prune() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.browseMu.Lock()
+	if c.root != nil {
+		c.pruneBrowseLocked("")
+	}
+	c.browseMu.Unlock()
 
-	c.pruneBrowseLocked("")
-	c.pruneItemIndexesLocked()
-	c.pruneEPUBsLocked("")
+	c.itemsMu.Lock()
+	if c.root != nil {
+		c.pruneItemIndexesLocked()
+	}
+	c.itemsMu.Unlock()
+
+	c.epubMu.Lock()
+	if c.root != nil {
+		c.pruneEPUBsLocked("")
+	}
+	c.epubMu.Unlock()
 	return nil
 }
 

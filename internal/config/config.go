@@ -30,8 +30,9 @@ const (
 	defaultFeedUpstreamTimeout    = 7 * time.Second
 	defaultContentUpstreamTimeout = 20 * time.Second
 
-	maxFeedsFileBytes = 1 << 20
-	minCacheCapBytes  = 1 << 20
+	maxFeedsFileBytes  = 1 << 20
+	maxConfiguredFeeds = 32
+	minCacheCapBytes   = 1 << 20
 
 	gutenbergHost = "www.gutenberg.org"
 )
@@ -44,10 +45,12 @@ const (
 	FormatGutenbergOPDS FeedFormat = "gutenberg-opds"
 	// FormatAtomRSS parses generic Atom 1.0 or RSS 2.0 ebook feeds.
 	FormatAtomRSS FeedFormat = "atom-rss"
+	// FormatOPDS2 parses generic OPDS 2.0 JSON catalog/navigation/search feeds.
+	FormatOPDS2 FeedFormat = "opds2"
 )
 
 var (
-	feedIDRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	feedIDRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 	dnsHostRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
 )
 
@@ -156,18 +159,18 @@ func defaultBaseConfig() Config {
 		CacheMaxBytes:           defaultCacheMaxBytes,
 		FeedUpstreamTimeout:     defaultFeedUpstreamTimeout,
 		ContentUpstreamTimeout:  defaultContentUpstreamTimeout,
-		FeedGlobalRatePerMin:    12,
+		FeedGlobalRatePerMin:    30,
 		FeedGlobalRateBurst:     15,
-		FeedGlobalMaxHour:       120,
+		FeedGlobalMaxHour:       300,
 		ContentGlobalRatePerMin: 6,
 		ContentGlobalRateBurst:  10,
 		ContentGlobalMaxHour:    60,
-		UserRatePerMin:          3,
-		UserRateBurst:           5,
-		AnonRatePerMin:          2,
-		AnonRateBurst:           3,
-		AnonMaxHour:             15,
-		FeedMaxConcurrency:      1,
+		UserRatePerMin:          6,
+		UserRateBurst:           8,
+		AnonRatePerMin:          6,
+		AnonRateBurst:           6,
+		AnonMaxHour:             60,
+		FeedMaxConcurrency:      2,
 		ContentMaxConcurrency:   1,
 	}
 }
@@ -271,6 +274,11 @@ func loadConfiguredFeeds(path string) ([]FeedConfig, error) {
 	if path == "" {
 		return DefaultFeeds(), nil
 	}
+	return LoadFeedsFile(path)
+}
+
+// LoadFeedsFile reads and validates a static { "feeds": [...] } JSON configuration file.
+func LoadFeedsFile(path string) ([]FeedConfig, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat EPUB_FEEDS_FILE: %w", err)
@@ -304,6 +312,9 @@ func loadConfiguredFeeds(path string) ([]FeedConfig, error) {
 	if len(doc.Feeds) == 0 {
 		return nil, errors.New("EPUB_FEEDS_FILE feeds array must contain at least 1 entry")
 	}
+	if len(doc.Feeds) > maxConfiguredFeeds {
+		return nil, fmt.Errorf("EPUB_FEEDS_FILE feeds array must not exceed %d entries", maxConfiguredFeeds)
+	}
 	return validateFeedsList(doc.Feeds)
 }
 
@@ -332,7 +343,7 @@ func validateFeedEntry(entry FeedConfig, seen map[string]struct{}) (FeedConfig, 
 	if !isPrintableRuneLength(title, 1, 200) {
 		return FeedConfig{}, fmt.Errorf("feed %q has invalid title", entry.ID)
 	}
-	if entry.Format != FormatGutenbergOPDS && entry.Format != FormatAtomRSS {
+	if entry.Format != FormatGutenbergOPDS && entry.Format != FormatAtomRSS && entry.Format != FormatOPDS2 {
 		return FeedConfig{}, fmt.Errorf("feed %q has unsupported format %q", entry.ID, entry.Format)
 	}
 	hosts, hostSet, err := normalizeAllowedHosts(entry.ID, entry.AllowedHosts)

@@ -1,0 +1,22 @@
+{
+  "feeds": [
+    {
+      "id": "gutenberg-popular",
+      "title": "Project Gutenberg — Popular",
+      "format": "gutenberg-opds",
+      "feedUrl": "https://www.gutenberg.org/ebooks/search.opds/?sort_order=downloads",
+      "allowedHosts": [
+        "www.gutenberg.org"
+      ]
+    },
+    {
+      "id": "gutenberg-latest",
+      "title": "Project Gutenberg — Latest",
+      "format": "gutenberg-opds",
+      "feedUrl": "https://www.gutenberg.org/ebooks/search.opds/?sort_order=release_date",
+      "allowedHosts": [
+        "www.gutenberg.org"
+      ]
+    }
+  ]
+}

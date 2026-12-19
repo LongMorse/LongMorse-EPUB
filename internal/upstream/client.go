@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -69,10 +70,66 @@ const (
 	KindTimeout
 )
 
+// AcceptMode selects the upstream Content-Type negotiation header for FetchFeed.
+type AcceptMode int
+
+const (
+	// AcceptXML requests Atom/RSS/XML feed representations (default).
+	AcceptXML AcceptMode = iota
+	// AcceptOPDS2 requests OPDS 2.0 / JSON feed representations.
+	AcceptOPDS2
+)
+
+// BlockStage identifies where a URL or network block occurred.
+type BlockStage string
+
+const (
+	StagePreFetch       BlockStage = "pre_fetch"
+	StageRedirect       BlockStage = "redirect"
+	StageDial           BlockStage = "dial"
+	StageLinkParse      BlockStage = "link_parse"
+	StageTemplateExpand BlockStage = "template_expand"
+	StageCacheRecheck   BlockStage = "cache_recheck"
+)
+
+// BlockReason classifies why an outbound target was rejected.
+type BlockReason string
+
+const (
+	ReasonHostNotAllowed   BlockReason = "host_not_allowed"
+	ReasonBlockedIP        BlockReason = "blocked_ip"
+	ReasonDisallowedScheme BlockReason = "disallowed_scheme"
+	ReasonTooManyRedirects BlockReason = "too_many_redirects"
+	ReasonUnsafeTemplate   BlockReason = "unsafe_template"
+)
+
+// BlockError captures structured SSRF/allowlist rejection context while
+// unwrapping to the underlying sentinel error.
+type BlockError struct {
+	Stage          BlockStage
+	Reason         BlockReason
+	TargetHost     string
+	BlockedIPClass string
+	Err            error
+}
+
+func (e *BlockError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("blocked at %s (%s)", e.Stage, e.Reason)
+}
+
+func (e *BlockError) Unwrap() error {
+	return e.Err
+}
+
 // UpstreamError captures typed upstream fetch failures.
 type UpstreamError struct {
 	Kind       ErrorKind
 	StatusCode int
+	RetryAfter string
+	FinalURL   string
 	Err        error
 }
 
@@ -105,10 +162,11 @@ type Options struct {
 	UserAgent string
 }
 
-// ConditionalHeaders carries optional HTTP validators for conditional feed requests.
+// ConditionalHeaders carries optional HTTP validators and Accept mode for feed requests.
 type ConditionalHeaders struct {
 	ETag         string
 	LastModified string
+	Accept       AcceptMode
 }
 
 // FeedFetchResult describes the outcome of FetchFeed.
@@ -117,6 +175,8 @@ type FeedFetchResult struct {
 	NotModified  bool
 	ETag         string
 	LastModified string
+	FinalURL     string
+	ContentType  string
 }
 
 // EPUBFetchResult describes a verified streamed EPUB payload.
@@ -175,77 +235,118 @@ func newClientWithRoundTripper(rt http.RoundTripper, opts Options) *Client {
 // non-opaque paths, no trailing DNS dot, and a host present in allowedHosts.
 func ValidateAllowedHTTPSURL(rawURL string, allowedHosts map[string]struct{}) (*url.URL, error) {
 	if rawURL == "" || hasControlOrSpace(rawURL) {
-		return nil, ErrDisallowedURL
+		return nil, &BlockError{Stage: StagePreFetch, Reason: ReasonHostNotAllowed, Err: ErrDisallowedURL}
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrDisallowedURL, err)
-	}
-	if u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.Host == "" {
-		return nil, ErrDisallowedURL
-	}
-	if strings.Contains(u.Host, "@") || strings.HasSuffix(u.Host, ":") {
-		return nil, ErrDisallowedURL
-	}
-	if port := u.Port(); port != "" && port != "443" {
-		return nil, ErrDisallowedURL
+		return nil, &BlockError{Stage: StagePreFetch, Reason: ReasonHostNotAllowed, Err: fmt.Errorf("%w: %w", ErrDisallowedURL, err)}
 	}
 	host := strings.ToLower(u.Hostname())
+	if u.Scheme != "https" {
+		return nil, &BlockError{Stage: StagePreFetch, Reason: ReasonDisallowedScheme, TargetHost: host, Err: ErrDisallowedURL}
+	}
+	if u.Opaque != "" || u.User != nil || u.Host == "" || strings.Contains(u.Host, "@") || strings.HasSuffix(u.Host, ":") {
+		return nil, &BlockError{Stage: StagePreFetch, Reason: ReasonHostNotAllowed, TargetHost: host, Err: ErrDisallowedURL}
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, &BlockError{Stage: StagePreFetch, Reason: ReasonHostNotAllowed, TargetHost: host, Err: ErrDisallowedURL}
+	}
 	if host == "" || strings.HasSuffix(host, ".") {
-		return nil, ErrDisallowedURL
+		return nil, &BlockError{Stage: StagePreFetch, Reason: ReasonHostNotAllowed, TargetHost: host, Err: ErrDisallowedURL}
+	}
+	if ip, ipErr := netip.ParseAddr(host); ipErr == nil {
+		if ipClass := ClassifyBlockedIP(ip); ipClass != "" {
+			return nil, &BlockError{Stage: StagePreFetch, Reason: ReasonBlockedIP, TargetHost: host, BlockedIPClass: ipClass, Err: ErrDisallowedURL}
+		}
 	}
 	if _, ok := allowedHosts[host]; !ok {
-		return nil, ErrDisallowedURL
+		return nil, &BlockError{Stage: StagePreFetch, Reason: ReasonHostNotAllowed, TargetHost: host, Err: ErrDisallowedURL}
 	}
 	return u, nil
+}
+
+// ClassifyBlockedIP returns the IP block class ("unspecified", "loopback",
+// "private", "link_local", "multicast", or "reserved") for blocked addresses,
+// or "" when addr is globally routable unicast outside denied prefixes.
+func ClassifyBlockedIP(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return "unspecified"
+	}
+	ip := addr.Unmap()
+	if ip.IsUnspecified() {
+		return "unspecified"
+	}
+	if ip.IsLoopback() {
+		return "loopback"
+	}
+	if ip.IsPrivate() {
+		return "private"
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return "link_local"
+	}
+	if ip.IsMulticast() {
+		return "multicast"
+	}
+	if !ip.IsGlobalUnicast() {
+		return "reserved"
+	}
+	for _, p := range deniedPrefixes {
+		if p.Contains(ip) {
+			return "reserved"
+		}
+	}
+	return ""
 }
 
 // IsBlockedIP reports whether ip falls into loopback, private, link-local,
 // multicast, unspecified, or reserved IPv4/IPv6 ranges after IPv4-unmapping.
 func IsBlockedIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	ip := addr.Unmap()
-	if !ip.IsGlobalUnicast() ||
-		ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified() {
-		return true
-	}
-	for _, p := range deniedPrefixes {
-		if p.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return ClassifyBlockedIP(addr) != ""
 }
 
 func ssrfDialControl(_ string, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
-		return ErrBlockedAddress
+		return &BlockError{Stage: StageDial, Reason: ReasonBlockedIP, BlockedIPClass: "unspecified", Err: ErrBlockedAddress}
 	}
-	if IsBlockedIP(ap.Addr()) {
-		return ErrBlockedAddress
+	if ipClass := ClassifyBlockedIP(ap.Addr()); ipClass != "" {
+		return &BlockError{
+			Stage:          StageDial,
+			Reason:         ReasonBlockedIP,
+			TargetHost:     ap.Addr().String(),
+			BlockedIPClass: ipClass,
+			Err:            ErrBlockedAddress,
+		}
 	}
 	return nil
 }
 
 func checkAllowedRedirect(userAgent string) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		targetHost := ""
+		if req.URL != nil {
+			targetHost = strings.ToLower(req.URL.Hostname())
+		}
 		if len(via) > maxRedirects {
-			return ErrRedirectBlocked
+			return &BlockError{Stage: StageRedirect, Reason: ReasonTooManyRedirects, TargetHost: targetHost, Err: ErrRedirectBlocked}
 		}
 		allowedHosts, ok := req.Context().Value(allowedHostsCtxKey{}).(map[string]struct{})
 		if !ok || len(allowedHosts) == 0 {
-			return ErrRedirectBlocked
+			return &BlockError{Stage: StageRedirect, Reason: ReasonHostNotAllowed, TargetHost: targetHost, Err: ErrRedirectBlocked}
 		}
 		if _, err := ValidateAllowedHTTPSURL(req.URL.String(), allowedHosts); err != nil {
-			return ErrRedirectBlocked
+			var be *BlockError
+			if errors.As(err, &be) {
+				return &BlockError{
+					Stage:          StageRedirect,
+					Reason:         be.Reason,
+					TargetHost:     be.TargetHost,
+					BlockedIPClass: be.BlockedIPClass,
+					Err:            ErrRedirectBlocked,
+				}
+			}
+			return &BlockError{Stage: StageRedirect, Reason: ReasonHostNotAllowed, TargetHost: targetHost, Err: ErrRedirectBlocked}
 		}
 		stripSensitiveHeaders(req.Header)
 		req.Header.Set("User-Agent", userAgent)
@@ -264,7 +365,7 @@ func stripSensitiveHeaders(h http.Header) {
 	}
 }
 
-// FetchFeed retrieves an allowlisted feed XML document up to MaxFeedBytes with optional validators.
+// FetchFeed retrieves an allowlisted feed document up to MaxFeedBytes with optional validators.
 func (c *Client) FetchFeed(ctx context.Context, feedURL string, allowedHosts map[string]struct{}, cond ConditionalHeaders) (FeedFetchResult, error) {
 	if _, err := ValidateAllowedHTTPSURL(feedURL, allowedHosts); err != nil {
 		return FeedFetchResult{}, &UpstreamError{Kind: KindUpstreamError, Err: err}
@@ -275,7 +376,11 @@ func (c *Client) FetchFeed(ctx context.Context, feedURL string, allowedHosts map
 		return FeedFetchResult{}, &UpstreamError{Kind: KindUpstreamError, Err: err}
 	}
 	req.Header.Set("User-Agent", c.userAgent)
-	req.Header.Set("Accept", "application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9")
+	if cond.Accept == AcceptOPDS2 {
+		req.Header.Set("Accept", "application/opds+json, application/json;q=0.9")
+	} else {
+		req.Header.Set("Accept", "application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9")
+	}
 	if cond.ETag != "" {
 		req.Header.Set("If-None-Match", cond.ETag)
 	}
@@ -289,22 +394,36 @@ func (c *Client) FetchFeed(ctx context.Context, feedURL string, allowedHosts map
 	}
 	defer resp.Body.Close() //nolint:errcheck // best-effort response close
 
+	finalURL := finalURLFromResp(resp, feedURL)
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+
 	if resp.StatusCode == http.StatusNotModified {
 		return FeedFetchResult{
 			NotModified:  true,
 			ETag:         firstNonEmpty(resp.Header.Get("ETag"), cond.ETag),
 			LastModified: firstNonEmpty(resp.Header.Get("Last-Modified"), cond.LastModified),
+			FinalURL:     finalURL,
+			ContentType:  contentType,
 		}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return FeedFetchResult{}, &UpstreamError{
 			Kind:       KindUpstreamError,
 			StatusCode: resp.StatusCode,
+			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
+			FinalURL:   finalURL,
 			Err:        errors.New("unexpected upstream feed HTTP status"),
 		}
 	}
+	if cond.Accept == AcceptOPDS2 && !isOPDS2JSONMediaType(contentType) {
+		return FeedFetchResult{}, &UpstreamError{
+			Kind:     KindUpstreamError,
+			FinalURL: finalURL,
+			Err:      fmt.Errorf("unexpected OPDS 2.0 upstream content-type %q", contentType),
+		}
+	}
 	if resp.ContentLength > MaxFeedBytes {
-		return FeedFetchResult{}, &UpstreamError{Kind: KindUpstreamError, Err: ErrFeedTooLarge}
+		return FeedFetchResult{}, &UpstreamError{Kind: KindUpstreamError, FinalURL: finalURL, Err: ErrFeedTooLarge}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxFeedBytes+1))
@@ -312,12 +431,14 @@ func (c *Client) FetchFeed(ctx context.Context, feedURL string, allowedHosts map
 		return FeedFetchResult{}, classifyTransportError(err)
 	}
 	if int64(len(body)) > MaxFeedBytes {
-		return FeedFetchResult{}, &UpstreamError{Kind: KindUpstreamError, Err: ErrFeedTooLarge}
+		return FeedFetchResult{}, &UpstreamError{Kind: KindUpstreamError, FinalURL: finalURL, Err: ErrFeedTooLarge}
 	}
 	return FeedFetchResult{
 		Body:         body,
 		ETag:         strings.TrimSpace(resp.Header.Get("ETag")),
 		LastModified: strings.TrimSpace(resp.Header.Get("Last-Modified")),
+		FinalURL:     finalURL,
+		ContentType:  contentType,
 	}, nil
 }
 
@@ -341,6 +462,7 @@ func (c *Client) FetchEPUBToFile(ctx context.Context, rawURL string, allowedHost
 	}
 	defer resp.Body.Close() //nolint:errcheck // best-effort response close
 
+	finalURL := finalURLFromResp(resp, rawURL)
 	if resp.StatusCode == http.StatusNotFound {
 		return EPUBFetchResult{}, ErrUpstreamNotFound
 	}
@@ -348,11 +470,13 @@ func (c *Client) FetchEPUBToFile(ctx context.Context, rawURL string, allowedHost
 		return EPUBFetchResult{}, &UpstreamError{
 			Kind:       KindUpstreamError,
 			StatusCode: resp.StatusCode,
+			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
+			FinalURL:   finalURL,
 			Err:        errors.New("unexpected upstream EPUB HTTP status"),
 		}
 	}
 	if resp.ContentLength > MaxEPUBBytes {
-		return EPUBFetchResult{}, &UpstreamError{Kind: KindUpstreamError, Err: ErrEPUBTooLarge}
+		return EPUBFetchResult{}, &UpstreamError{Kind: KindUpstreamError, FinalURL: finalURL, Err: ErrEPUBTooLarge}
 	}
 
 	total, err := copyVerifiedEPUBStream(resp.Body, dst)
@@ -420,4 +544,26 @@ func firstNonEmpty(a, b string) string {
 		return trimmed
 	}
 	return strings.TrimSpace(b)
+}
+
+func finalURLFromResp(resp *http.Response, fallback string) string {
+	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
+		return resp.Request.URL.String()
+	}
+	return fallback
+}
+
+func isOPDS2JSONMediaType(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return false
+	}
+	lower := strings.ToLower(mediaType)
+	return lower == "application/opds+json" ||
+		lower == "application/json" ||
+		strings.HasSuffix(lower, "+json")
 }

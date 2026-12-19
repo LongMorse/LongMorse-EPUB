@@ -238,3 +238,65 @@ func TestRedirectsHeaders304AndPayloadChecks(t *testing.T) {
 		t.Fatalf("expected IsTimeout, got %v", err)
 	}
 }
+
+func TestOPDS2AcceptFinalURLRetryAfterAndBlockError(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/opds2.json":
+			if got := r.Header.Get("Accept"); got != "application/opds+json, application/json;q=0.9" {
+				http.Error(w, "bad accept: "+got, http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/opds+json; charset=utf-8")
+			mustWriteTestBody(t, w, []byte(`{"metadata":{"title":"Catalog"}}`))
+		case "/opds2-html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			mustWriteTestBody(t, w, []byte("<html>interstitial</html>"))
+		case "/throttled":
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rt := &hostRewriteRoundTripper{tlsSrv: srv}
+	client := NewTestClient(rt, Options{})
+	allowed := map[string]struct{}{"allowed.example": {}}
+	ctx := context.Background()
+
+	res, err := client.FetchFeed(ctx, "https://allowed.example/opds2.json", allowed, ConditionalHeaders{Accept: AcceptOPDS2})
+	if err != nil {
+		t.Fatalf("FetchFeed OPDS2: %v", err)
+	}
+	if res.FinalURL != "https://allowed.example/opds2.json" || res.ContentType == "" {
+		t.Fatalf("unexpected FinalURL/ContentType: %+v", res)
+	}
+
+	if _, err := client.FetchFeed(ctx, "https://allowed.example/opds2-html", allowed, ConditionalHeaders{Accept: AcceptOPDS2}); err == nil {
+		t.Fatalf("expected error for text/html on AcceptOPDS2")
+	}
+
+	_, err = client.FetchFeed(ctx, "https://allowed.example/throttled", allowed, ConditionalHeaders{Accept: AcceptOPDS2})
+	var ue *UpstreamError
+	if !errors.As(err, &ue) || ue.StatusCode != http.StatusTooManyRequests || ue.RetryAfter != "45" || ue.FinalURL != "https://allowed.example/throttled" {
+		t.Fatalf("unexpected UpstreamError: %+v err=%v", ue, err)
+	}
+
+	_, err = client.FetchFeed(ctx, "http://allowed.example/opds2.json", allowed, ConditionalHeaders{})
+	var be *BlockError
+	if !errors.As(err, &be) || be.Stage != StagePreFetch || be.Reason != ReasonDisallowedScheme || !errors.Is(err, ErrDisallowedURL) {
+		t.Fatalf("unexpected scheme BlockError: %+v err=%v", be, err)
+	}
+
+	_, err = client.FetchFeed(ctx, "https://evil.example/opds2.json", allowed, ConditionalHeaders{})
+	if !errors.As(err, &be) || be.Stage != StagePreFetch || be.Reason != ReasonHostNotAllowed || be.TargetHost != "evil.example" {
+		t.Fatalf("unexpected host BlockError: %+v err=%v", be, err)
+	}
+
+	dialErr := ssrfDialControl("tcp", "127.0.0.1:443", nil)
+	if !errors.As(dialErr, &be) || be.Stage != StageDial || be.Reason != ReasonBlockedIP || be.BlockedIPClass != "loopback" || !errors.Is(dialErr, ErrBlockedAddress) {
+		t.Fatalf("unexpected dial BlockError: %+v err=%v", be, dialErr)
+	}
+}

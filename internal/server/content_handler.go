@@ -12,6 +12,7 @@ import (
 
 	"github.com/LongMorse/LongMorse-EPUB/internal/cache"
 	"github.com/LongMorse/LongMorse-EPUB/internal/config"
+	"github.com/LongMorse/LongMorse-EPUB/internal/obs"
 	"github.com/LongMorse/LongMorse-EPUB/internal/upstream"
 )
 
@@ -53,7 +54,7 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request, workRef s
 		return
 	}
 	feed, exists := s.feedsByID[parts[0]]
-	if !exists || feed.Format != config.FormatAtomRSS {
+	if !exists || (feed.Format != config.FormatAtomRSS && feed.Format != config.FormatOPDS2) {
 		writeJSONError(w, r, http.StatusNotFound, "not_found", "Requested EPUB content was not found.")
 		return
 	}
@@ -69,8 +70,12 @@ func (s *Server) handleGutenbergContent(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, r, neg.StatusCode, neg.Code, neg.Message)
 		return
 	}
+	if state, remSec, trigStatus := s.cooldown.Peek("www.gutenberg.org"); state == cooldownActive || state == cooldownProbeWait {
+		writeFailureError(w, r, cooldownFailure(trigStatus, remSec))
+		return
+	}
 	s.serveUpstreamEPUB(w, r, workRef, "gutenberg", bookID, allowed, func(sfCtx context.Context, dst *os.File) (upstream.EPUBFetchResult, error) {
-		return s.fetchGutenbergWithFallback(sfCtx, workRef, bookID, dst)
+		return s.fetchGutenbergWithFallback(sfCtx, r.Context(), workRef, bookID, dst)
 	})
 }
 
@@ -85,22 +90,33 @@ func (s *Server) handleGenericFeedContent(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if _, err := upstream.ValidateAllowedHTTPSURL(targetURL, feed.AllowedHostSet); err != nil {
+		s.logBlockError(r.Context(), feed.ID, upstream.StageCacheRecheck, err, targetURL)
 		writeJSONError(w, r, http.StatusBadGateway, "upstream_error", "Cached EPUB URL violates active host allowlist.")
 		return
 	}
+	if state, remSec, trigStatus := s.cooldown.Peek(hostFromURL(targetURL)); state == cooldownActive || state == cooldownProbeWait {
+		writeFailureError(w, r, cooldownFailure(trigStatus, remSec))
+		return
+	}
 	s.serveUpstreamEPUB(w, r, workRef, subDir, itemKey, feed.AllowedHostSet, func(sfCtx context.Context, dst *os.File) (upstream.EPUBFetchResult, error) {
-		if err := acquireUpstreamSlotAndQuota(sfCtx, s.contentSem, s.contentGlobalLimiter, "Upstream EPUB rate limit exceeded."); err != nil {
-			return upstream.EPUBFetchResult{}, err
-		}
-		defer s.contentSem.Release()
-		res, err := s.upstream.FetchEPUBToFile(sfCtx, targetURL, feed.AllowedHostSet, dst)
-		if err != nil {
-			if errors.Is(err, upstream.ErrUpstreamNotFound) {
-				return upstream.EPUBFetchResult{}, &httpFailure{status: http.StatusNotFound, code: "not_found", message: "Upstream EPUB was not found."}
-			}
-			return upstream.EPUBFetchResult{}, mapUpstreamError(err)
-		}
-		return res, nil
+		var res upstream.EPUBFetchResult
+		err := s.runWithUpstreamGate(
+			sfCtx, targetURL,
+			s.contentSem, s.contentGlobalLimiter,
+			"content_global", "content_concurrency", "/v1/content", "Upstream EPUB rate limit exceeded.",
+			func() (bool, error) {
+				var fetchErr error
+				res, fetchErr = s.upstream.FetchEPUBToFile(sfCtx, targetURL, feed.AllowedHostSet, dst)
+				if fetchErr == nil {
+					return true, nil
+				}
+				if errors.Is(fetchErr, upstream.ErrUpstreamNotFound) {
+					return true, &httpFailure{status: http.StatusNotFound, code: "not_found", message: "Upstream EPUB was not found."}
+				}
+				return false, s.mapUpstreamErrorWithObs(r.Context(), targetURL, "/v1/content", fetchErr)
+			},
+		)
+		return res, err
 	})
 }
 
@@ -128,7 +144,7 @@ func (s *Server) serveUpstreamEPUB(
 	allowedHosts map[string]struct{},
 	fetchFn func(sfCtx context.Context, dst *os.File) (upstream.EPUBFetchResult, error),
 ) {
-	if fail := s.checkCallerAndGlobalPeek(r, s.contentGlobalLimiter); fail != nil {
+	if fail := s.checkCallerAndGlobalPeek(r, s.contentGlobalLimiter, "content_global", "/v1/content"); fail != nil {
 		writeFailureError(w, r, fail)
 		return
 	}
@@ -219,36 +235,58 @@ func (s *Server) handleContentFlightCompletion(w http.ResponseWriter, r *http.Re
 	writeJSONError(w, r, http.StatusBadGateway, "upstream_error", "Cached EPUB became unavailable.")
 }
 
-func (s *Server) fetchGutenbergWithFallback(sfCtx context.Context, workRef, bookID string, dst *os.File) (upstream.EPUBFetchResult, error) {
-	if err := acquireUpstreamSlotAndQuota(sfCtx, s.contentSem, s.contentGlobalLimiter, "Upstream EPUB rate limit exceeded."); err != nil {
-		return upstream.EPUBFetchResult{}, err
-	}
-	defer s.contentSem.Release()
-
+func (s *Server) fetchGutenbergWithFallback(sfCtx, reqCtx context.Context, workRef, bookID string, dst *os.File) (upstream.EPUBFetchResult, error) {
 	allowed := map[string]struct{}{"www.gutenberg.org": {}}
 	primaryURL := fmt.Sprintf("https://www.gutenberg.org/ebooks/%s.epub.noimages", bookID)
-	res, err := s.upstream.FetchEPUBToFile(sfCtx, primaryURL, allowed, dst)
-	if err == nil {
-		return res, nil
-	}
-	if !errors.Is(err, upstream.ErrUpstreamNotFound) {
-		return upstream.EPUBFetchResult{}, s.classifyAndMaybeNegCacheGutenberg(workRef, err)
-	}
-
-	if s.contentGlobalLimiter != nil {
-		if ok, retry := s.contentGlobalLimiter.Allow(); !ok {
-			return upstream.EPUBFetchResult{}, &httpFailure{status: http.StatusTooManyRequests, code: "rate_limited", message: "Upstream EPUB rate limit exceeded.", retryAfter: retry}
-		}
-	}
 	fallbackURL := fmt.Sprintf("https://www.gutenberg.org/ebooks/%s.epub3.images", bookID)
-	res, fallbackErr := s.upstream.FetchEPUBToFile(sfCtx, fallbackURL, allowed, dst)
-	if fallbackErr == nil {
-		return res, nil
-	}
-	return upstream.EPUBFetchResult{}, s.classifyAndMaybeNegCacheGutenberg(workRef, fallbackErr)
+
+	var res upstream.EPUBFetchResult
+	err := s.runWithUpstreamGate(
+		sfCtx, primaryURL,
+		s.contentSem, s.contentGlobalLimiter,
+		"content_global", "content_concurrency", "/v1/content", "Upstream EPUB rate limit exceeded.",
+		func() (bool, error) {
+			return s.fetchGutenbergPrimaryOrFallback(sfCtx, reqCtx, workRef, primaryURL, fallbackURL, allowed, dst, &res)
+		},
+	)
+	return res, err
 }
 
-func (s *Server) classifyAndMaybeNegCacheGutenberg(workRef string, err error) *httpFailure {
+func (s *Server) fetchGutenbergPrimaryOrFallback(
+	sfCtx, reqCtx context.Context,
+	workRef, primaryURL, fallbackURL string,
+	allowed map[string]struct{},
+	dst *os.File,
+	out *upstream.EPUBFetchResult,
+) (bool, error) {
+	res, err := s.upstream.FetchEPUBToFile(sfCtx, primaryURL, allowed, dst)
+	if err == nil {
+		*out = res
+		return true, nil
+	}
+	if !errors.Is(err, upstream.ErrUpstreamNotFound) {
+		return false, s.classifyAndMaybeNegCacheGutenberg(reqCtx, primaryURL, workRef, err)
+	}
+	if s.contentGlobalLimiter != nil {
+		if ok, retry, reason := s.contentGlobalLimiter.AllowWithReason(); !ok {
+			s.logger.WarnThrottled("upstream_rate_limited", "content_global", "Upstream EPUB rate limit exceeded.", obs.DefaultCooldown,
+				"limiter", "content_global",
+				"limit_kind", reason,
+				"retry_after_sec", retry,
+				"route", "/v1/content",
+			)
+			return false, &httpFailure{status: http.StatusTooManyRequests, code: "rate_limited", message: "Upstream EPUB rate limit exceeded.", retryAfter: retry}
+		}
+	}
+	res, fallbackErr := s.upstream.FetchEPUBToFile(sfCtx, fallbackURL, allowed, dst)
+	if fallbackErr == nil {
+		*out = res
+		return true, nil
+	}
+	return errors.Is(fallbackErr, upstream.ErrUpstreamNotFound), s.classifyAndMaybeNegCacheGutenberg(reqCtx, fallbackURL, workRef, fallbackErr)
+}
+
+func (s *Server) classifyAndMaybeNegCacheGutenberg(reqCtx context.Context, targetURL, workRef string, err error) *httpFailure {
 	if errors.Is(err, upstream.ErrUpstreamNotFound) {
 		s.negativeCache.Put(workRef, http.StatusNotFound, "not_found", "Requested Gutenberg EPUB was not found.")
 		return &httpFailure{status: http.StatusNotFound, code: "not_found", message: "Requested Gutenberg EPUB was not found."}
@@ -257,7 +295,7 @@ func (s *Server) classifyAndMaybeNegCacheGutenberg(workRef string, err error) *h
 		s.negativeCache.Put(workRef, http.StatusBadGateway, "upstream_error", "Upstream EPUB failed size or format validation.")
 		return &httpFailure{status: http.StatusBadGateway, code: "upstream_error", message: "Upstream EPUB failed size or format validation."}
 	}
-	return mapUpstreamError(err)
+	return s.mapUpstreamErrorWithObs(reqCtx, targetURL, "/v1/content", err)
 }
 
 func writeStaticEPUBBytes(w http.ResponseWriter, r *http.Request, body []byte) {

@@ -52,11 +52,68 @@ type FeedItem struct {
 	DirectEPUBURL    string `json:"directEpubUrl,omitempty"`
 }
 
+// BrowseNode represents a browsable group or downloadable unit emitted by a feed adapter.
+type BrowseNode struct {
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	Title            string `json:"title"`
+	Subtitle         string `json:"subtitle,omitempty"`
+	WorkID           string `json:"workId"`
+	WorkTitle        string `json:"workTitle"`
+	Language         string `json:"language,omitempty"`
+	ContentType      string `json:"contentType,omitempty"`
+	ByteSizeEstimate int    `json:"byteSizeEstimate,omitempty"`
+	LibraryEntry     *bool  `json:"libraryEntry,omitempty"`
+	Acquisition      string `json:"acquisition,omitempty"`
+}
+
+// FacetOption describes a single selectable hypermedia filter link.
+type FacetOption struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Count  *int   `json:"count,omitempty"`
+	Active *bool  `json:"active,omitempty"`
+}
+
+// FacetGroup describes a facet group returned with an OPDS 2.0 browse or search page.
+type FacetGroup struct {
+	Title   string        `json:"title"`
+	Options []FacetOption `json:"options"`
+}
+
+// NavLink maps an opaque navigation/group/facet/cursor token to its canonical URL.
+type NavLink struct {
+	Token        string `json:"token"`
+	Kind         string `json:"kind"`
+	CanonicalURL string `json:"canonicalUrl"`
+}
+
+// SearchField describes an optional field in a discovered OPDS 2.0 search template.
+type SearchField struct {
+	Name  string `json:"name"`
+	Label string `json:"label"`
+}
+
+// SearchDescriptor holds root search template metadata extracted from an OPDS 2.0 feed.
+type SearchDescriptor struct {
+	RawHref              string        `json:"rawHref"`
+	FinalURL             string        `json:"finalUrl"`
+	CanonicalTemplateURL string        `json:"canonicalTemplateUrl"`
+	QueryParam           string        `json:"queryParam"`
+	Fields               []SearchField `json:"fields,omitempty"`
+}
+
 // ParsedPage represents a normalized cached feed or search page.
 type ParsedPage struct {
-	SchemaVersion int        `json:"schemaVersion"`
-	Items         []FeedItem `json:"items"`
-	NextCursor    string     `json:"nextCursor,omitempty"`
+	SchemaVersion int               `json:"schemaVersion"`
+	Items         []FeedItem        `json:"items"`
+	NextCursor    string            `json:"nextCursor,omitempty"`
+	Nodes         []BrowseNode      `json:"nodes,omitempty"`
+	InlineGroups  [][]BrowseNode    `json:"inlineGroups,omitempty"`
+	Facets        []FacetGroup      `json:"facets,omitempty"`
+	NavLinks      []NavLink         `json:"navLinks,omitempty"`
+	CanonicalURL  string            `json:"canonicalUrl,omitempty"`
+	Search        *SearchDescriptor `json:"search,omitempty"`
 }
 
 // ParseGutenbergCursor validates and decodes a Gutenberg page start_index cursor.
@@ -307,7 +364,7 @@ func buildGenericAtomItem(feedID string, entryBase *url.URL, entry xmlAtomEntry,
 	if !ok {
 		return FeedItem{}, false
 	}
-	itemKey := sha256Hex(best.resolvedURL)[:24]
+	itemKey := Sha256Hex(best.resolvedURL)[:24]
 	workRef := feedID + "/" + itemKey
 	if _, dup := seen[workRef]; dup {
 		return FeedItem{}, false
@@ -423,7 +480,7 @@ func buildGenericRSSItem(feedID string, base *url.URL, entry xmlRSSItem, allowed
 		return FeedItem{}, false
 	}
 
-	itemKey := sha256Hex(best.resolvedURL)[:24]
+	itemKey := Sha256Hex(best.resolvedURL)[:24]
 	workRef := feedID + "/" + itemKey
 	if _, dup := seen[workRef]; dup {
 		return FeedItem{}, false
@@ -583,7 +640,8 @@ func truncateUTF8(s string, maxBytes int) string {
 	return strings.TrimSpace(s[:cut])
 }
 
-func sha256Hex(s string) string {
+// Sha256Hex returns the lowercase hexadecimal SHA-256 digest of s.
+func Sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
 }
