@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"mime"
 	"net/url"
 	"regexp"
@@ -38,8 +39,12 @@ var (
 	gutenbergCursorRe = regexp.MustCompile(`^p([2-9]|[1-9][0-9]{1,3}|10000)$`)
 	offsetCursorRe    = regexp.MustCompile(`^o([1-9][0-9]{0,5})$`)
 	gutenbergBookIDRe = regexp.MustCompile(`^https?://(?:www\.)?gutenberg\.org/ebooks/([1-9][0-9]{0,7})\.opds$`)
+	gutenbergGroupRe  = regexp.MustCompile(`^gutenberg-group/([1-9][0-9]{0,7}(?:,[1-9][0-9]{0,7}){1,11})$`)
 	downloadsOnlyRe   = regexp.MustCompile(`^[0-9]+\s+downloads$`)
 	bcp47Re           = regexp.MustCompile(`^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$`)
+	lifespanSuffixRe  = regexp.MustCompile(`,\s*(?:\d{4}|\?)?\s*-\s*(?:\d{4}|\?)?\s*$`)
+	htmlTagRe         = regexp.MustCompile(`<[^>]+>`)
+	blockBreakTagRe   = regexp.MustCompile(`(?i)(?:</p\s*>|<br\s*/?>)`)
 )
 
 // FeedItem is a normalized browseable/searchable EPUB entry from a feed.
@@ -48,6 +53,7 @@ type FeedItem struct {
 	Title            string `json:"title"`
 	Subtitle         string `json:"subtitle,omitempty"`
 	Language         string `json:"language,omitempty"`
+	EditionDetail    string `json:"editionDetail,omitempty"`
 	ByteSizeEstimate int    `json:"byteSizeEstimate,omitempty"`
 	DirectEPUBURL    string `json:"directEpubUrl,omitempty"`
 }
@@ -61,10 +67,12 @@ type BrowseNode struct {
 	WorkID           string `json:"workId"`
 	WorkTitle        string `json:"workTitle"`
 	Language         string `json:"language,omitempty"`
+	EditionDetail    string `json:"editionDetail,omitempty"`
 	ContentType      string `json:"contentType,omitempty"`
 	ByteSizeEstimate int    `json:"byteSizeEstimate,omitempty"`
 	LibraryEntry     *bool  `json:"libraryEntry,omitempty"`
 	Acquisition      string `json:"acquisition,omitempty"`
+	Downloads        int    `json:"downloads,omitempty"`
 }
 
 // FacetOption describes a single selectable hypermedia filter link.
@@ -194,14 +202,27 @@ type xmlAtomLink struct {
 	Length string `xml:"length,attr"`
 }
 
+type xmlAtomContent struct {
+	Text  string `xml:",chardata"`
+	Inner string `xml:",innerxml"`
+}
+
 type xmlAtomEntry struct {
-	Base     string          `xml:"base,attr"`
-	ID       string          `xml:"id"`
-	Title    string          `xml:"title"`
-	Authors  []xmlAtomAuthor `xml:"author"`
-	Content  string          `xml:"content"`
-	Language string          `xml:"language"`
-	Links    []xmlAtomLink   `xml:"link"`
+	Base         string            `xml:"base,attr"`
+	ID           string            `xml:"id"`
+	Title        string            `xml:"title"`
+	Authors      []xmlAtomAuthor   `xml:"author"`
+	Contributors []xmlAtomAuthor   `xml:"contributor"`
+	Published    string            `xml:"published"`
+	Categories   []xmlAtomCategory `xml:"category"`
+	ContentXML   xmlAtomContent    `xml:"content"`
+	Language     string            `xml:"language"`
+	Links        []xmlAtomLink     `xml:"link"`
+}
+
+type xmlAtomCategory struct {
+	Scheme string `xml:"scheme,attr"`
+	Term   string `xml:"term,attr"`
 }
 
 type xmlAtomAuthor struct {
@@ -280,7 +301,7 @@ func parseGutenbergEntry(entry xmlAtomEntry, seen map[string]struct{}) (FeedItem
 
 	subtitle := joinAuthors(entry.Authors)
 	if subtitle == "" {
-		content := strings.TrimSpace(entry.Content)
+		content := strings.TrimSpace(entry.ContentXML.Text)
 		if content != "" && !downloadsOnlyRe.MatchString(content) {
 			subtitle = truncateUTF8(content, maxFieldBytes)
 		}
@@ -644,4 +665,310 @@ func truncateUTF8(s string, maxBytes int) string {
 func Sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+func normalizeGroupPart(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+// ParseGutenbergGroupID validates a synthetic gutenberg-group/<id1,id2,...> node ID
+// and returns the deduplicated Gutenberg numeric book IDs (2..12 IDs).
+func ParseGutenbergGroupID(nodeID string) ([]string, bool) {
+	m := gutenbergGroupRe.FindStringSubmatch(strings.TrimSpace(nodeID))
+	if m == nil {
+		return nil, false
+	}
+	raw := strings.Split(m[1], ",")
+	seen := make(map[string]struct{}, len(raw))
+	ids := make([]string, 0, len(raw))
+	for _, id := range raw {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) < 2 {
+		return nil, false
+	}
+	return ids, true
+}
+
+// BuildGutenbergDetailURL returns the Gutenberg OPDS entry feed URL for a single book ID.
+func BuildGutenbergDetailURL(bookID string) string {
+	return "https://www.gutenberg.org/ebooks/" + bookID + ".opds"
+}
+
+func collectUniqueGutenbergIDs(items []FeedItem, limit int) []string {
+	ids := make([]string, 0, min(len(items), limit))
+	seenID := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		id, ok := strings.CutPrefix(item.WorkRef, "gutenberg/")
+		if !ok || id == "" {
+			continue
+		}
+		if _, dup := seenID[id]; dup {
+			continue
+		}
+		seenID[id] = struct{}{}
+		ids = append(ids, id)
+		if len(ids) >= limit {
+			break
+		}
+	}
+	return ids
+}
+
+// BuildGutenbergBrowseNodes groups Gutenberg search/browse items sharing normalized
+// (Title, Subtitle) into collapsible group nodes for lazy sub-feed enrichment, while
+// emitting unique items directly as downloadable unit nodes.
+func BuildGutenbergBrowseNodes(items []FeedItem) []BrowseNode {
+	type itemGroup struct {
+		items []FeedItem
+	}
+	var groups []*itemGroup
+	byKey := make(map[string]int, len(items))
+	for _, item := range items {
+		k := normalizeGroupPart(item.Title) + "\x00" + normalizeGroupPart(item.Subtitle)
+		if idx, ok := byKey[k]; ok {
+			groups[idx].items = append(groups[idx].items, item)
+			continue
+		}
+		byKey[k] = len(groups)
+		groups = append(groups, &itemGroup{items: []FeedItem{item}})
+	}
+
+	nodes := make([]BrowseNode, 0, len(items))
+	libFalse := false
+	for _, g := range groups {
+		ids := collectUniqueGutenbergIDs(g.items, 12)
+		if len(g.items) == 1 || len(ids) < 2 {
+			for _, item := range g.items {
+				nodes = append(nodes, feedItemToBrowseNode(item))
+			}
+			continue
+		}
+		first := g.items[0]
+		groupID := "gutenberg-group/" + strings.Join(ids, ",")
+		nodes = append(nodes, BrowseNode{
+			ID:            groupID,
+			Kind:          "group",
+			Title:         first.Title,
+			Subtitle:      first.Subtitle,
+			WorkID:        groupID,
+			WorkTitle:     first.Title,
+			Language:      first.Language,
+			EditionDetail: fmt.Sprintf("%d editions — browse to compare", len(g.items)),
+			LibraryEntry:  &libFalse,
+		})
+	}
+	return nodes
+}
+
+// GutenbergBookDetail holds rich edition metadata parsed from /ebooks/<id>.opds.
+type GutenbergBookDetail struct {
+	BookID           string
+	Title            string
+	Author           string
+	Illustrator      string
+	Translator       string
+	PublishedYear    string
+	Downloads        int
+	Language         string
+	Category         string
+	HasEPUB          bool
+	ByteSizeEstimate int
+	EditionNote      string
+}
+
+func extractGutenbergEPUBInfo(links []xmlAtomLink) (hasEPUB bool, byteSize int) {
+	bestTier := 99
+	for _, ln := range links {
+		if !isEPUBMIME(ln.Type) {
+			continue
+		}
+		if _, ok := atomLinkRelRank(ln.Rel); !ok {
+			continue
+		}
+		hasEPUB = true
+		lowerHref := strings.ToLower(ln.Href)
+		tier := 3
+		switch {
+		case strings.Contains(lowerHref, ".epub.noimages"):
+			tier = 1
+		case strings.Contains(lowerHref, ".epub3.images"):
+			tier = 2
+		}
+		sz := parsePositiveLength(ln.Length)
+		if tier < bestTier || (tier == bestTier && sz > 0 && byteSize == 0) {
+			bestTier = tier
+			byteSize = sz
+		}
+	}
+	return hasEPUB, byteSize
+}
+
+func extractGutenbergCategory(cats []xmlAtomCategory) string {
+	for _, cat := range cats {
+		if strings.Contains(strings.ToLower(cat.Scheme), "dcmitype") && strings.TrimSpace(cat.Term) != "" {
+			return strings.TrimSpace(cat.Term)
+		}
+	}
+	return ""
+}
+
+// ParseGutenbergDetailOPDS parses a Gutenberg per-book OPDS entry feed (/ebooks/<id>.opds).
+func ParseGutenbergDetailOPDS(bookID string, xmlBytes []byte) (GutenbergBookDetail, error) {
+	root, err := sniffRootLocalName(xmlBytes)
+	if err != nil || root != "feed" {
+		return GutenbergBookDetail{}, ErrInvalidFeedXML
+	}
+	var doc xmlAtomFeed
+	if err := xml.Unmarshal(xmlBytes, &doc); err != nil {
+		return GutenbergBookDetail{}, fmt.Errorf("%w: %w", ErrInvalidFeedXML, err)
+	}
+	if len(doc.Entries) == 0 {
+		return GutenbergBookDetail{}, fmt.Errorf("%w: missing entry", ErrInvalidFeedXML)
+	}
+	entry := doc.Entries[0]
+	hasEPUB, byteSize := extractGutenbergEPUBInfo(entry.Links)
+	detail := GutenbergBookDetail{
+		BookID:           bookID,
+		Title:            truncateUTF8(strings.TrimSpace(entry.Title), maxFieldBytes),
+		Author:           joinAuthors(entry.Authors),
+		Language:         normalizeBCP47(entry.Language),
+		Category:         extractGutenbergCategory(entry.Categories),
+		HasEPUB:          hasEPUB,
+		ByteSizeEstimate: byteSize,
+	}
+	parseGutenbergContentLines(entry.ContentXML, &detail)
+	if detail.Illustrator == "" && len(entry.Contributors) > 0 {
+		detail.Illustrator = stripLifespan(joinAuthors(entry.Contributors))
+	}
+	if detail.Title == "" {
+		detail.Title = "Project Gutenberg #" + bookID
+	}
+	return detail, nil
+}
+
+func parseGutenbergContentLines(content xmlAtomContent, detail *GutenbergBookDetail) {
+	raw := content.Inner
+	if strings.TrimSpace(raw) == "" {
+		raw = content.Text
+	}
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	withBreaks := blockBreakTagRe.ReplaceAllString(raw, "\n")
+	plain := html.UnescapeString(htmlTagRe.ReplaceAllString(withBreaks, ""))
+	for _, line := range strings.Split(plain, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			applyGutenbergContentLine(trimmed, detail)
+		}
+	}
+}
+
+func setIfEmpty(dst *string, val string) {
+	if *dst == "" {
+		*dst = val
+	}
+}
+
+func applyGutenbergContentLine(trimmed string, detail *GutenbergBookDetail) {
+	key, val, ok := strings.Cut(trimmed, ":")
+	if !ok {
+		return
+	}
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return
+	}
+	switch key {
+	case "Author":
+		setIfEmpty(&detail.Author, stripLifespan(val))
+	case "Illustrator":
+		setIfEmpty(&detail.Illustrator, stripLifespan(val))
+	case "Translator":
+		setIfEmpty(&detail.Translator, stripLifespan(val))
+	case "Published":
+		setIfEmpty(&detail.PublishedYear, extractYear4(val))
+	case "Downloads":
+		if n, err := strconv.Atoi(strings.ReplaceAll(val, ",", "")); err == nil && n > 0 {
+			detail.Downloads = n
+		}
+	case "Category":
+		setIfEmpty(&detail.Category, val)
+	case "Note":
+		lowerNote := strings.ToLower(val)
+		if !strings.HasPrefix(lowerNote, "wikipedia") && !strings.HasPrefix(lowerNote, "project gutenberg has several") {
+			setIfEmpty(&detail.EditionNote, truncateRunes(val, 96))
+		}
+	}
+}
+
+func stripLifespan(name string) string {
+	return strings.TrimSpace(lifespanSuffixRe.ReplaceAllString(strings.TrimSpace(name), ""))
+}
+
+func formatCommaInt(n int) string {
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		return s
+	}
+	var b strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+// DetailToBrowseNode converts a parsed Gutenberg detail record into a downloadable BrowseNode,
+// filtering out non-EPUB or audio ("Sound") entries.
+func DetailToBrowseNode(d GutenbergBookDetail) (BrowseNode, bool) {
+	if !d.HasEPUB || strings.EqualFold(d.Category, "Sound") {
+		return BrowseNode{}, false
+	}
+	parts := []string{"PG #" + d.BookID}
+	if d.Translator != "" {
+		parts = append(parts, "Trans. "+d.Translator)
+	}
+	if d.Illustrator != "" {
+		parts = append(parts, "Illus. "+d.Illustrator)
+	}
+	if d.PublishedYear != "" {
+		parts = append(parts, d.PublishedYear)
+	}
+	if d.EditionNote != "" && d.Translator == "" && d.Illustrator == "" {
+		parts = append(parts, d.EditionNote)
+	}
+	if d.Downloads > 0 {
+		parts = append(parts, formatCommaInt(d.Downloads)+" downloads")
+	}
+	libTrue := true
+	workRef := "gutenberg/" + d.BookID
+	return BrowseNode{
+		ID:               workRef,
+		Kind:             "unit",
+		Title:            d.Title,
+		Subtitle:         d.Author,
+		WorkID:           workRef,
+		WorkTitle:        d.Title,
+		Language:         d.Language,
+		EditionDetail:    truncateRunes(strings.Join(parts, " · "), 256),
+		ContentType:      epubMIME,
+		ByteSizeEstimate: d.ByteSizeEstimate,
+		LibraryEntry:     &libTrue,
+		Acquisition:      "download",
+		Downloads:        d.Downloads,
+	}, true
 }

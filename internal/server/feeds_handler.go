@@ -1,12 +1,14 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -86,6 +88,10 @@ func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
 	}
 	if m := opds2InlineGroupRe.FindStringSubmatch(node); m != nil {
 		s.serveOPDS2InlineGroup(w, r, m[1], m[2], m[3], cursor)
+		return
+	}
+	if ids, ok := feeds.ParseGutenbergGroupID(node); ok {
+		s.serveGutenbergEditionGroup(w, r, ids, cursor)
 		return
 	}
 	if !isValidBrowseNodeID(node) {
@@ -212,7 +218,7 @@ func (s *Server) serveGutenbergBrowse(w http.ResponseWriter, r *http.Request, fe
 
 	if hit && fresh && !wantRefresh {
 		s.writeFullBrowseResponse(w, r, BrowseResponse{
-			Nodes:      feedItemsToBrowseNodes(cached.Items),
+			Nodes:      convertFeedBrowseNodes(feeds.BuildGutenbergBrowseNodes(cached.Items)),
 			NextCursor: cached.NextCursor,
 			Search:     searchCaps,
 		}, s.remainingTTLHeader(meta.FetchedAt))
@@ -232,7 +238,7 @@ func (s *Server) serveGutenbergBrowse(w http.ResponseWriter, r *http.Request, fe
 	if fail != nil {
 		if hit {
 			s.writeFullBrowseResponse(w, r, BrowseResponse{
-				Nodes:      feedItemsToBrowseNodes(cached.Items),
+				Nodes:      convertFeedBrowseNodes(feeds.BuildGutenbergBrowseNodes(cached.Items)),
 				NextCursor: cached.NextCursor,
 				Search:     searchCaps,
 			}, "private, no-store")
@@ -242,10 +248,219 @@ func (s *Server) serveGutenbergBrowse(w http.ResponseWriter, r *http.Request, fe
 		return
 	}
 	s.writeFullBrowseResponse(w, r, BrowseResponse{
-		Nodes:      feedItemsToBrowseNodes(page.Items),
+		Nodes:      convertFeedBrowseNodes(feeds.BuildGutenbergBrowseNodes(page.Items)),
 		NextCursor: page.NextCursor,
 		Search:     searchCaps,
 	}, s.remainingTTLHeader(fetchedAt))
+}
+
+type gutenbergCacheSlot struct {
+	id          string
+	cached      feeds.ParsedPage
+	meta        cache.FeedMeta
+	fresh       bool
+	hit         bool
+	wantRefresh bool
+}
+
+func (s *Server) preflightGutenbergEditionGroup(w http.ResponseWriter, r *http.Request, ids []string) ([]gutenbergCacheSlot, bool) {
+	slots := make([]gutenbergCacheSlot, 0, len(ids))
+	anyFetchNeeded := false
+	allCached := true
+	for _, id := range ids {
+		cached, meta, fresh, hit := s.cache.GetBrowse("gutenberg-detail", "b"+id, s.cfg.FeedFreshTTL)
+		wantRefresh := s.effectiveNoCache(r, fresh, hit, meta.FetchedAt)
+		if !hit || !fresh || wantRefresh {
+			anyFetchNeeded = true
+		}
+		if !hit {
+			allCached = false
+		}
+		slots = append(slots, gutenbergCacheSlot{
+			id:          id,
+			cached:      cached,
+			meta:        meta,
+			fresh:       fresh,
+			hit:         hit,
+			wantRefresh: wantRefresh,
+		})
+	}
+	if !anyFetchNeeded {
+		return slots, true
+	}
+	const route = "/v1/browse"
+	if state, remSec, trigStatus := s.cooldown.Peek("www.gutenberg.org"); state == cooldownActive || state == cooldownProbeWait {
+		if !allCached {
+			writeFailureError(w, r, cooldownFailure(trigStatus, remSec))
+			return nil, false
+		}
+		return slots, true
+	}
+	if fail := s.checkCallerAndGlobalPeek(r, s.feedGlobalLimiter, "feed_global", route); fail != nil {
+		writeFailureError(w, r, fail)
+		return nil, false
+	}
+	return slots, true
+}
+
+func fallbackGutenbergUnitNode(bookID string) feeds.BrowseNode {
+	libTrue := true
+	workRef := "gutenberg/" + bookID
+	return feeds.BrowseNode{
+		ID:            workRef,
+		Kind:          "unit",
+		Title:         "Project Gutenberg #" + bookID,
+		WorkID:        workRef,
+		WorkTitle:     "Project Gutenberg #" + bookID,
+		EditionDetail: "PG #" + bookID + " · Details unavailable",
+		LibraryEntry:  &libTrue,
+		Acquisition:   "download",
+	}
+}
+
+func (s *Server) resolveGutenbergCacheSlot(r *http.Request, sl gutenbergCacheSlot) ([]feeds.BrowseNode, time.Time, bool, *httpFailure) {
+	if sl.hit && sl.fresh && !sl.wantRefresh {
+		return sl.cached.Nodes, sl.meta.FetchedAt, false, nil
+	}
+	sfKey := "gutenberg-detail:" + sl.id
+	if sl.wantRefresh {
+		sfKey += ":refresh"
+	}
+	ch := s.feedFlight.DoChan(sfKey, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(s.bgCtx, s.cfg.FeedUpstreamTimeout)
+		defer cancel()
+		page, meta, err := s.refreshGutenbergDetailPage(sfCtx, r.Context(), sl.id, sl.wantRefresh)
+		if err != nil {
+			return nil, err
+		}
+		return sfPageResult{page: page, fetchedAt: meta.FetchedAt}, nil
+	})
+
+	var page feeds.ParsedPage
+	var fetchedAt time.Time
+	var fetchFail *httpFailure
+	select {
+	case res := <-ch:
+		page, fetchedAt, fetchFail = extractSFPageResult(res.Val, res.Err)
+	case <-r.Context().Done():
+		fetchFail = &httpFailure{status: http.StatusGatewayTimeout, code: "upstream_timeout", message: "Request canceled."}
+	}
+
+	if fetchFail == nil {
+		return page.Nodes, fetchedAt, false, nil
+	}
+	if sl.hit {
+		return sl.cached.Nodes, time.Time{}, true, nil
+	}
+	return []feeds.BrowseNode{fallbackGutenbergUnitNode(sl.id)}, time.Time{}, false, fetchFail
+}
+
+func (s *Server) collectGutenbergEditionGroupNodes(r *http.Request, slots []gutenbergCacheSlot) (nodes []feeds.BrowseNode, minFetchedAt time.Time, hasMinTime bool, anyStale bool, firstFail *httpFailure) {
+	successCount := 0
+	minFetchedAt = s.now().UTC()
+	for _, sl := range slots {
+		slotNodes, fetchedAt, stale, fail := s.resolveGutenbergCacheSlot(r, sl)
+		nodes = append(nodes, slotNodes...)
+		if fail != nil {
+			if firstFail == nil {
+				firstFail = fail
+			}
+			continue
+		}
+		successCount++
+		if stale {
+			anyStale = true
+		} else if !hasMinTime || fetchedAt.Before(minFetchedAt) {
+			minFetchedAt = fetchedAt
+			hasMinTime = true
+		}
+	}
+	if successCount > 0 {
+		firstFail = nil
+	}
+	return nodes, minFetchedAt, hasMinTime, anyStale, firstFail
+}
+
+func (s *Server) serveGutenbergEditionGroup(w http.ResponseWriter, r *http.Request, ids []string, cursor string) {
+	if !s.cfg.HasGutenbergSearch {
+		writeJSONError(w, r, http.StatusNotFound, "not_found", "Browse node not found.")
+		return
+	}
+	if cursor != "" {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid_request", "Pagination cursor is not supported for this edition group.")
+		return
+	}
+	slots, ok := s.preflightGutenbergEditionGroup(w, r, ids)
+	if !ok {
+		return
+	}
+	resultNodes, minFetchedAt, hasMinTime, anyStale, allFailed := s.collectGutenbergEditionGroupNodes(r, slots)
+	if allFailed != nil {
+		writeFailureError(w, r, allFailed)
+		return
+	}
+
+	slices.SortStableFunc(resultNodes, func(a, b feeds.BrowseNode) int {
+		return cmp.Compare(b.Downloads, a.Downloads)
+	})
+	cacheControl := "private, no-store"
+	if !anyStale && hasMinTime {
+		cacheControl = s.remainingTTLHeader(minFetchedAt)
+	}
+	s.writeFullBrowseResponse(w, r, BrowseResponse{
+		Nodes: convertFeedBrowseNodes(resultNodes),
+		Search: &BrowseSearchCapabilities{
+			Supported:   true,
+			ActiveScope: "gutenberg",
+			Scopes:      []BrowseSearchScope{{ID: "gutenberg", Label: "Project Gutenberg"}},
+		},
+	}, cacheControl)
+}
+
+func finishGutenbergProbe(state cooldownState, finishProbe func(bool), ok bool) {
+	if state == cooldownProbe && finishProbe != nil {
+		finishProbe(ok)
+	}
+}
+
+func (s *Server) refreshGutenbergDetailPage(sfCtx, reqCtx context.Context, bookID string, wantRefresh bool) (feeds.ParsedPage, cache.FeedMeta, error) {
+	if !wantRefresh {
+		if again, againMeta, againFresh, againHit := s.cache.GetBrowse("gutenberg-detail", "b"+bookID, s.cfg.FeedFreshTTL); againHit && againFresh {
+			return again, againMeta, nil
+		}
+	}
+	state, retrySec, trigStatus, finishProbe := s.cooldown.Check("www.gutenberg.org")
+	if state == cooldownActive || state == cooldownProbeWait {
+		return feeds.ParsedPage{}, cache.FeedMeta{}, cooldownFailure(trigStatus, retrySec)
+	}
+
+	const route = "/v1/browse"
+	if err := acquireUpstreamSlotAndQuotaWithObs(sfCtx, s.logger, s.feedSem, s.feedGlobalLimiter, "feed_global", "feed_concurrency", route, "Feed upstream rate limit exceeded."); err != nil {
+		finishGutenbergProbe(state, finishProbe, false)
+		return feeds.ParsedPage{}, cache.FeedMeta{}, err
+	}
+	defer s.feedSem.Release()
+
+	detailURL := feeds.BuildGutenbergDetailURL(bookID)
+	res, err := s.upstream.FetchFeed(sfCtx, detailURL, map[string]struct{}{"www.gutenberg.org": {}}, upstream.ConditionalHeaders{})
+	finishGutenbergProbe(state, finishProbe, err == nil)
+	if err != nil {
+		return feeds.ParsedPage{}, cache.FeedMeta{}, s.mapUpstreamErrorWithObs(reqCtx, detailURL, route, err)
+	}
+	detail, err := feeds.ParseGutenbergDetailOPDS(bookID, res.Body)
+	if err != nil {
+		return feeds.ParsedPage{}, cache.FeedMeta{}, &httpFailure{status: http.StatusBadGateway, code: "upstream_error", message: "Upstream detail returned invalid XML."}
+	}
+	var detailNodes []feeds.BrowseNode
+	if node, ok := feeds.DetailToBrowseNode(detail); ok {
+		detailNodes = []feeds.BrowseNode{node}
+	}
+	page := feeds.ParsedPage{SchemaVersion: 1, Items: []feeds.FeedItem{}, Nodes: detailNodes}
+	storedMeta, err := s.cache.PutBrowse("gutenberg-detail", "b"+bookID, page, res.ETag, res.LastModified)
+	if err != nil {
+		return feeds.ParsedPage{}, cache.FeedMeta{}, &httpFailure{status: http.StatusBadGateway, code: "upstream_error", message: "Failed to persist book detail cache."}
+	}
+	return page, storedMeta, nil
 }
 
 func (s *Server) serveGenericFeedBrowse(w http.ResponseWriter, r *http.Request, feed config.FeedConfig, offset int) {
@@ -898,7 +1113,7 @@ func (s *Server) handleGutenbergSearch(w http.ResponseWriter, r *http.Request, q
 
 func (s *Server) maybeMergeLocalSearch(query string, start int, remoteItems []feeds.FeedItem, mergeLocal bool) []BrowseNode {
 	if !mergeLocal {
-		return feedItemsToBrowseNodes(remoteItems)
+		return convertFeedBrowseNodes(feeds.BuildGutenbergBrowseNodes(remoteItems))
 	}
 	return s.mergeSearchPageNodes(query, start, remoteItems)
 }
@@ -1272,7 +1487,7 @@ func (s *Server) remainingTTLHeader(fetchedAt time.Time) string {
 }
 
 func (s *Server) mergeSearchPageNodes(query string, start int, remoteItems []feeds.FeedItem) []BrowseNode {
-	remoteNodes := feedItemsToBrowseNodes(remoteItems)
+	remoteNodes := convertFeedBrowseNodes(feeds.BuildGutenbergBrowseNodes(remoteItems))
 	if start != 1 {
 		return remoteNodes
 	}
@@ -1369,6 +1584,7 @@ func feedItemToBrowseNode(item feeds.FeedItem) BrowseNode {
 		WorkID:           item.WorkRef,
 		WorkTitle:        item.Title,
 		Language:         item.Language,
+		EditionDetail:    item.EditionDetail,
 		ContentType:      "application/epub+zip",
 		ByteSizeEstimate: item.ByteSizeEstimate,
 		LibraryEntry:     &libTrue,
@@ -1427,6 +1643,7 @@ func convertFeedBrowseNodes(in []feeds.BrowseNode) []BrowseNode {
 			WorkID:           n.WorkID,
 			WorkTitle:        n.WorkTitle,
 			Language:         n.Language,
+			EditionDetail:    n.EditionDetail,
 			ContentType:      n.ContentType,
 			ByteSizeEstimate: n.ByteSizeEstimate,
 			LibraryEntry:     n.LibraryEntry,

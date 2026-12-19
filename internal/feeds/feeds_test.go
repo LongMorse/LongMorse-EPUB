@@ -327,3 +327,150 @@ func TestParseOPDS2PageBrowseSearchFacetsAndBudgets(t *testing.T) {
 		t.Fatalf("expected (top=200, inline=200), got (%d, %d)", len(budgetPage.Nodes), len(budgetPage.InlineGroups[0]))
 	}
 }
+
+func TestOPDS2EditionDetailAndDisambiguation(t *testing.T) {
+	t.Parallel()
+
+	allowed := map[string]struct{}{"catalog.example": {}}
+	raw := []byte(`{
+		"metadata": {"title": "Classics"},
+		"publications": [
+			{
+				"metadata": {
+					"title": "A Christmas Carol",
+					"subtitle": "Illustrated Edition",
+					"author": "Charles Dickens",
+					"illustrator": ["Arthur Rackham"],
+					"publisher": "Heinemann",
+					"published": "1915-01-01",
+					"identifier": "urn:book:carol-rackham"
+				},
+				"links": [{"rel": "` + opds2OpenAccessRel + `", "type": "` + epubMIME + `", "href": "https://catalog.example/carol-1.epub"}]
+			},
+			{
+				"metadata": {
+					"title": "A Christmas Carol",
+					"author": "Charles Dickens",
+					"identifier": "urn:book:carol-a"
+				},
+				"links": [{"rel": "` + opds2OpenAccessRel + `", "type": "` + epubMIME + `", "href": "https://catalog.example/carol-2.epub"}]
+			},
+			{
+				"metadata": {
+					"title": "A Christmas Carol",
+					"author": "Charles Dickens",
+					"identifier": "urn:book:carol-b"
+				},
+				"links": [{"rel": "` + opds2OpenAccessRel + `", "type": "` + epubMIME + `", "href": "https://catalog.example/carol-3.epub"}]
+			}
+		]
+	}`)
+
+	page, _, err := ParseOPDS2Page("cat1", "https://catalog.example/feed", "root", raw, allowed)
+	if err != nil {
+		t.Fatalf("ParseOPDS2Page: %v", err)
+	}
+	if len(page.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes, got %d", len(page.Nodes))
+	}
+	first := page.Nodes[0]
+	for _, want := range []string{"Illustrated Edition", "Illus. Arthur Rackham", "Heinemann", "1915"} {
+		if !strings.Contains(first.EditionDetail, want) {
+			t.Fatalf("first.EditionDetail = %q, want substring %q", first.EditionDetail, want)
+		}
+	}
+	if page.Nodes[1].EditionDetail == "" || page.Nodes[2].EditionDetail == "" {
+		t.Fatalf("expected colliding duplicates to receive non-empty EditionDetail, got %q and %q", page.Nodes[1].EditionDetail, page.Nodes[2].EditionDetail)
+	}
+	if page.Nodes[1].EditionDetail == page.Nodes[2].EditionDetail {
+		t.Fatalf("expected colliding duplicates to have distinct EditionDetail, both were %q", page.Nodes[1].EditionDetail)
+	}
+}
+
+func TestGutenbergGroupAndDetailParsing(t *testing.T) {
+	t.Parallel()
+
+	ids, ok := ParseGutenbergGroupID("gutenberg-group/19337,24022,30368")
+	if !ok || len(ids) != 3 || ids[0] != "19337" || ids[1] != "24022" || ids[2] != "30368" {
+		t.Fatalf("ParseGutenbergGroupID valid = (%v, %v), want ([19337 24022 30368], true)", ids, ok)
+	}
+	for _, bad := range []string{"", "gutenberg-group/", "gutenberg-group/19337", "gutenberg-group/abc,123", "other/1,2"} {
+		if _, ok := ParseGutenbergGroupID(bad); ok {
+			t.Fatalf("ParseGutenbergGroupID(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	nodes := BuildGutenbergBrowseNodes([]FeedItem{
+		{WorkRef: "gutenberg/19337", Title: "A Christmas Carol", Subtitle: "Charles Dickens"},
+		{WorkRef: "gutenberg/24022", Title: "A Christmas Carol", Subtitle: "Charles Dickens"},
+		{WorkRef: "gutenberg/1342", Title: "Pride and Prejudice", Subtitle: "Jane Austen"},
+	})
+	if len(nodes) != 2 {
+		t.Fatalf("BuildGutenbergBrowseNodes len = %d, want 2: %+v", len(nodes), nodes)
+	}
+	if nodes[0].Kind != "group" || nodes[0].ID != "gutenberg-group/19337,24022" || !strings.Contains(nodes[0].EditionDetail, "2 editions") {
+		t.Fatalf("expected grouped node first, got %+v", nodes[0])
+	}
+	if nodes[1].Kind != "unit" || nodes[1].ID != "gutenberg/1342" {
+		t.Fatalf("expected unique unit node second, got %+v", nodes[1])
+	}
+
+	detailXML := []byte(`<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry>
+  <id>https://www.gutenberg.org/ebooks/24022.opds</id>
+  <title>A Christmas Carol</title>
+  <author><name>Charles Dickens</name></author>
+  <language>en</language>
+  <content type="xhtml">
+    <div xmlns="http://www.w3.org/1999/xhtml">
+      <p>Illustrator: Arthur Rackham</p>
+      <p>Published: 1915</p>
+      <p>Downloads: 420</p>
+      <p>Category: Fiction</p>
+    </div>
+  </content>
+  <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/ebooks/24022.epub3.images" length="999999"/>
+  <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/ebooks/24022.epub.noimages" length="123456"/>
+</entry>
+</feed>`)
+
+	detail, err := ParseGutenbergDetailOPDS("24022", detailXML)
+	if err != nil {
+		t.Fatalf("ParseGutenbergDetailOPDS: %v", err)
+	}
+	unit, ok := DetailToBrowseNode(detail)
+	if !ok {
+		t.Fatalf("DetailToBrowseNode returned ok=false for valid EPUB detail: %+v", detail)
+	}
+	if unit.ID != "gutenberg/24022" || unit.ByteSizeEstimate != 123456 || unit.Downloads != 420 {
+		t.Fatalf("unexpected unit fields: %+v", unit)
+	}
+	for _, want := range []string{"Illus. Arthur Rackham", "1915", "420 downloads", "PG #24022"} {
+		if !strings.Contains(unit.EditionDetail, want) {
+			t.Fatalf("unit.EditionDetail = %q, want substring %q", unit.EditionDetail, want)
+		}
+	}
+
+	soundXML := []byte(`<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry>
+  <id>https://www.gutenberg.org/ebooks/19505.opds</id>
+  <title>A Christmas Carol</title>
+  <content type="xhtml">
+    <div xmlns="http://www.w3.org/1999/xhtml">
+      <p>Category: Sound</p>
+    </div>
+  </content>
+  <link rel="http://opds-spec.org/acquisition" type="audio/mpeg" href="/files/19505/audio.mp3" length="500000"/>
+</entry>
+</feed>`)
+
+	soundDetail, err := ParseGutenbergDetailOPDS("19505", soundXML)
+	if err != nil {
+		t.Fatalf("ParseGutenbergDetailOPDS sound: %v", err)
+	}
+	if _, ok := DetailToBrowseNode(soundDetail); ok {
+		t.Fatalf("expected Category: Sound / non-EPUB detail to be filtered out")
+	}
+}

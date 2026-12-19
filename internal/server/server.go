@@ -88,6 +88,7 @@ type BrowseNode struct {
 	WorkID           string `json:"workId"`
 	WorkTitle        string `json:"workTitle"`
 	Language         string `json:"language,omitempty"`
+	EditionDetail    string `json:"editionDetail,omitempty"`
 	ContentType      string `json:"contentType,omitempty"`
 	ByteSizeEstimate int    `json:"byteSizeEstimate,omitempty"`
 	LibraryEntry     *bool  `json:"libraryEntry,omitempty"`

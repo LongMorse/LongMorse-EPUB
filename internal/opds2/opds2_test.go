@@ -240,3 +240,59 @@ func TestParseAndExpandSearchTemplate(t *testing.T) {
 		}
 	})
 }
+
+func TestParseFeedExtendedMetadata(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{
+		"metadata": {"title": "Catalog"},
+		"publications": [{
+			"metadata": {
+				"title": "A Christmas Carol",
+				"subtitle": {"en": "A Ghost Story of Christmas"},
+				"author": "Charles Dickens",
+				"translator": [{"name": "Jane Trans"}],
+				"illustrator": ["Arthur Rackham"],
+				"editor": "John Editor",
+				"publisher": {"name": "Chapman & Hall"},
+				"published": "1843-12-19",
+				"identifier": "urn:isbn:9780141389479"
+			},
+			"links": [{
+				"rel": "http://opds-spec.org/acquisition/open-access",
+				"type": "application/epub+zip",
+				"href": "https://catalog.example/books/carol.epub"
+			}]
+		}]
+	}`)
+
+	feed, err := ParseFeed(raw)
+	if err != nil {
+		t.Fatalf("ParseFeed: %v", err)
+	}
+	if len(feed.Publications) != 1 {
+		t.Fatalf("expected 1 publication, got %d", len(feed.Publications))
+	}
+	meta := feed.Publications[0].Metadata
+	if got := meta.Subtitle.String(); got != "A Ghost Story of Christmas" {
+		t.Fatalf("Subtitle = %q, want %q", got, "A Ghost Story of Christmas")
+	}
+	if len(meta.Translator) != 1 || meta.Translator[0].Name.String() != "Jane Trans" {
+		t.Fatalf("Translator = %+v, want Jane Trans", meta.Translator)
+	}
+	if len(meta.Illustrator) != 1 || meta.Illustrator[0].Name.String() != "Arthur Rackham" {
+		t.Fatalf("Illustrator = %+v, want Arthur Rackham", meta.Illustrator)
+	}
+	if len(meta.Editor) != 1 || meta.Editor[0].Name.String() != "John Editor" {
+		t.Fatalf("Editor = %+v, want John Editor", meta.Editor)
+	}
+	if len(meta.Publisher) != 1 || meta.Publisher[0].Name.String() != "Chapman & Hall" {
+		t.Fatalf("Publisher = %+v, want Chapman & Hall", meta.Publisher)
+	}
+	if meta.Published != "1843-12-19" {
+		t.Fatalf("Published = %q, want 1843-12-19", meta.Published)
+	}
+	if meta.Identifier != "urn:isbn:9780141389479" {
+		t.Fatalf("Identifier = %q, want urn:isbn:9780141389479", meta.Identifier)
+	}
+}

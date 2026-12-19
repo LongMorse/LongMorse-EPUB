@@ -1371,3 +1371,210 @@ func TestHalfOpenProbeConcurrencyRateLimitAndSearchlessFallback(t *testing.T) {
 		t.Fatalf("missing upstream_concurrency_timeout log in:\n%s", logs)
 	}
 }
+
+func TestIssue21GutenbergDuplicateGroupingAndLazyEnrichment(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	var mu sync.Mutex
+	hits := make(map[string]int)
+	getHits := func(path string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return hits[path]
+	}
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Path
+		if r.URL.RawQuery != "" {
+			key += "?" + r.URL.RawQuery
+		}
+		mu.Lock()
+		hits[key]++
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/atom+xml")
+		switch key {
+		case "/ebooks/search.opds/?query=Carol":
+			mustWriteHTTP(t, w, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry><id>https://www.gutenberg.org/ebooks/19337.opds</id><title>A Christmas Carol</title><content type="text">Charles Dickens</content></entry>
+  <entry><id>https://www.gutenberg.org/ebooks/24022.opds</id><title>A Christmas Carol</title><content type="text">Charles Dickens</content></entry>
+  <entry><id>https://www.gutenberg.org/ebooks/19505.opds</id><title>A Christmas Carol</title><content type="text">Charles Dickens</content></entry>
+</feed>`))
+		case "/ebooks/19337.opds":
+			mustWriteHTTP(t, w, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+  <id>https://www.gutenberg.org/ebooks/19337.opds</id>
+  <title>A Christmas Carol</title>
+  <author><name>Charles Dickens</name></author>
+  <language>en</language>
+  <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Downloads: 350</p><p>Category: Fiction</p></div></content>
+  <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/ebooks/19337.epub.noimages" length="95000"/>
+</entry></feed>`))
+		case "/ebooks/24022.opds":
+			mustWriteHTTP(t, w, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+  <id>https://www.gutenberg.org/ebooks/24022.opds</id>
+  <title>A Christmas Carol</title>
+  <author><name>Charles Dickens</name></author>
+  <language>en</language>
+  <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Illustrator: Arthur Rackham</p><p>Published: 1915</p><p>Downloads: 900</p><p>Category: Fiction</p></div></content>
+  <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/ebooks/24022.epub.noimages" length="111000"/>
+</entry></feed>`))
+		case "/ebooks/19505.opds":
+			mustWriteHTTP(t, w, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+  <id>https://www.gutenberg.org/ebooks/19505.opds</id>
+  <title>A Christmas Carol</title>
+  <author><name>Charles Dickens</name></author>
+  <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Category: Sound</p></div></content>
+  <link rel="http://opds-spec.org/acquisition" type="audio/mpeg" href="/files/19505/audio.mp3" length="500000"/>
+</entry></feed>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(tlsSrv.Close)
+
+	cacheDir := t.TempDir()
+	diskCache, err := cache.New(cache.Options{
+		RootDir:  cacheDir,
+		MaxBytes: 10 * 1024 * 1024,
+		Now:      clock,
+	})
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := diskCache.Close(); err != nil {
+			t.Errorf("close diskCache: %v", err)
+		}
+	})
+
+	feedSem, err := limiter.NewSemaphore(4)
+	if err != nil {
+		t.Fatalf("feedSem: %v", err)
+	}
+	contentSem, err := limiter.NewSemaphore(2)
+	if err != nil {
+		t.Fatalf("contentSem: %v", err)
+	}
+
+	cfg := config.Config{
+		ListenAddr:              ":0",
+		EnableFeeds:             true,
+		HasGutenbergSearch:      true,
+		CacheDir:                cacheDir,
+		FeedFreshTTL:            time.Hour,
+		FeedMinRefreshInterval:  60 * time.Second,
+		CacheMaxBytes:           10 * 1024 * 1024,
+		FeedUpstreamTimeout:     5 * time.Second,
+		ContentUpstreamTimeout:  10 * time.Second,
+		FeedGlobalRatePerMin:    600,
+		FeedGlobalRateBurst:     50,
+		FeedGlobalMaxHour:       500,
+		ContentGlobalRatePerMin: 600,
+		ContentGlobalRateBurst:  50,
+		ContentGlobalMaxHour:    500,
+		UserRatePerMin:          60,
+		UserRateBurst:           20,
+		AnonRatePerMin:          60,
+		AnonRateBurst:           20,
+		AnonMaxHour:             100,
+		FeedMaxConcurrency:      4,
+		ContentMaxConcurrency:   2,
+		Feeds: []config.FeedConfig{
+			{
+				ID:             "gutenberg-popular",
+				Title:          "Project Gutenberg — Popular",
+				Format:         config.FormatGutenbergOPDS,
+				FeedURL:        "https://www.gutenberg.org/ebooks/search.opds/?sort_order=downloads",
+				AllowedHosts:   []string{"www.gutenberg.org"},
+				AllowedHostSet: map[string]struct{}{"www.gutenberg.org": {}},
+			},
+		},
+	}
+
+	srv, err := NewWithDependencies(Dependencies{
+		WorkerJS:             []byte(`export const ok = true;`),
+		Config:               cfg,
+		Cache:                diskCache,
+		SearchCache:          cache.NewSearchCache(clock),
+		NegativeCache:        cache.NewNegativeCache(clock),
+		Upstream:             upstream.NewTestClient(&mockTLSRoundTripper{tlsSrv: tlsSrv}, upstream.Options{}),
+		UserLimiter:          limiter.NewUserLimiter(cfg.UserRatePerMin, cfg.UserRateBurst, clock),
+		AnonLimiter:          limiter.NewGlobalLimiter(cfg.AnonRatePerMin, cfg.AnonRateBurst, cfg.AnonMaxHour, clock),
+		FeedGlobalLimiter:    limiter.NewGlobalLimiter(cfg.FeedGlobalRatePerMin, cfg.FeedGlobalRateBurst, cfg.FeedGlobalMaxHour, clock),
+		ContentGlobalLimiter: limiter.NewGlobalLimiter(cfg.ContentGlobalRatePerMin, cfg.ContentGlobalRateBurst, cfg.ContentGlobalMaxHour, clock),
+		FeedSem:              feedSem,
+		ContentSem:           contentSem,
+		Now:                  clock,
+	})
+	if err != nil {
+		t.Fatalf("NewWithDependencies: %v", err)
+	}
+
+	// 1. Search groups duplicate entries with zero detail upstream hits.
+	searchRec := httptest.NewRecorder()
+	srv.ServeHTTP(searchRec, httptest.NewRequest(http.MethodGet, "/v1/search?q=Carol", nil))
+	if searchRec.Code != http.StatusOK {
+		t.Fatalf("search status = %d: %s", searchRec.Code, searchRec.Body.String())
+	}
+	var searchResp BrowseResponse
+	if err := json.Unmarshal(searchRec.Body.Bytes(), &searchResp); err != nil {
+		t.Fatalf("decode search: %v", err)
+	}
+	if len(searchResp.Nodes) != 1 {
+		t.Fatalf("expected 1 grouped search node, got %d: %+v", len(searchResp.Nodes), searchResp.Nodes)
+	}
+	groupNode := searchResp.Nodes[0]
+	if groupNode.ID != "gutenberg-group/19337,24022,19505" || groupNode.Kind != "group" || !strings.Contains(groupNode.EditionDetail, "3 editions") {
+		t.Fatalf("unexpected group node: %+v", groupNode)
+	}
+	for _, p := range []string{"/ebooks/19337.opds", "/ebooks/24022.opds", "/ebooks/19505.opds"} {
+		if got := getHits(p); got != 0 {
+			t.Fatalf("expected 0 detail hits for %s during search, got %d", p, got)
+		}
+	}
+
+	// 2. Browsing the group lazily enriches, drops Category: Sound, sorts by downloads desc, and populates EditionDetail.
+	grpRec := httptest.NewRecorder()
+	srv.ServeHTTP(grpRec, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(groupNode.ID), nil))
+	if grpRec.Code != http.StatusOK {
+		t.Fatalf("group browse status = %d: %s", grpRec.Code, grpRec.Body.String())
+	}
+	var grpResp BrowseResponse
+	if err := json.Unmarshal(grpRec.Body.Bytes(), &grpResp); err != nil {
+		t.Fatalf("decode group browse: %v", err)
+	}
+	if len(grpResp.Nodes) != 2 {
+		t.Fatalf("expected 2 EPUB editions (Sound filtered out), got %d: %+v", len(grpResp.Nodes), grpResp.Nodes)
+	}
+	if grpResp.Nodes[0].ID != "gutenberg/24022" || grpResp.Nodes[1].ID != "gutenberg/19337" {
+		t.Fatalf("expected sorted [gutenberg/24022, gutenberg/19337], got [%s, %s]", grpResp.Nodes[0].ID, grpResp.Nodes[1].ID)
+	}
+	if grpResp.Nodes[0].ByteSizeEstimate != 111000 || grpResp.Nodes[1].ByteSizeEstimate != 95000 {
+		t.Fatalf("unexpected byte sizes: %d, %d", grpResp.Nodes[0].ByteSizeEstimate, grpResp.Nodes[1].ByteSizeEstimate)
+	}
+	if !strings.Contains(grpResp.Nodes[0].EditionDetail, "Illus. Arthur Rackham") || grpResp.Nodes[0].EditionDetail == grpResp.Nodes[1].EditionDetail {
+		t.Fatalf("unexpected editionDetails: %q vs %q", grpResp.Nodes[0].EditionDetail, grpResp.Nodes[1].EditionDetail)
+	}
+	for _, p := range []string{"/ebooks/19337.opds", "/ebooks/24022.opds", "/ebooks/19505.opds"} {
+		if got := getHits(p); got != 1 {
+			t.Fatalf("expected 1 lazy detail hit for %s, got %d", p, got)
+		}
+	}
+
+	// 3. Repeat browse hits disk cache without additional upstream calls.
+	grpRec2 := httptest.NewRecorder()
+	srv.ServeHTTP(grpRec2, httptest.NewRequest(http.MethodGet, "/v1/browse?node="+url.QueryEscape(groupNode.ID), nil))
+	if grpRec2.Code != http.StatusOK {
+		t.Fatalf("repeat group browse status = %d: %s", grpRec2.Code, grpRec2.Body.String())
+	}
+	for _, p := range []string{"/ebooks/19337.opds", "/ebooks/24022.opds", "/ebooks/19505.opds"} {
+		if got := getHits(p); got != 1 {
+			t.Fatalf("expected cached repeat browse to keep 1 hit for %s, got %d", p, got)
+		}
+	}
+}

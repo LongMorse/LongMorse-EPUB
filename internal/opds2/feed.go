@@ -244,7 +244,14 @@ type Link struct {
 // Metadata models OPDS 2.0 feed, group, publication, or facet metadata.
 type Metadata struct {
 	Title         LocalizedText `json:"title"`
+	Subtitle      LocalizedText `json:"subtitle,omitempty"`
 	Author        Contributors  `json:"author,omitempty"`
+	Translator    Contributors  `json:"translator,omitempty"`
+	Illustrator   Contributors  `json:"illustrator,omitempty"`
+	Editor        Contributors  `json:"editor,omitempty"`
+	Publisher     Contributors  `json:"publisher,omitempty"`
+	Published     string        `json:"published,omitempty"`
+	Identifier    string        `json:"identifier,omitempty"`
 	Language      StringOrSlice `json:"language,omitempty"`
 	NumberOfItems *int          `json:"numberOfItems,omitempty"`
 	ItemsPerPage  *int          `json:"itemsPerPage,omitempty"`

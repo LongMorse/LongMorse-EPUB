@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	opds2MaxListNodes    = 200
-	opds2MaxPageNodes    = 400
-	opds2MaxFacetGroups  = 10
-	opds2MaxFacetOptions = 50
-	opds2MaxGroupTitle   = 64
-	opds2MaxFacetTitle   = 128
+	opds2MaxListNodes     = 200
+	opds2MaxPageNodes     = 400
+	opds2MaxFacetGroups   = 10
+	opds2MaxFacetOptions  = 50
+	opds2MaxGroupTitle    = 64
+	opds2MaxFacetTitle    = 128
+	opds2MaxEditionDetail = 256
 
 	opds2OpenAccessRel = "http://opds-spec.org/acquisition/open-access"
 )
@@ -155,6 +156,10 @@ func (b *opds2Builder) buildBrowseNodes(doc opds2.Feed, parentPageKey string) ([
 
 	pubBudget := min(opds2MaxListNodes-len(topNodes), opds2MaxPageNodes-len(topNodes)-usedInline)
 	topNodes = append(topNodes, b.buildPublicationNodes(doc.Publications, pubBudget)...)
+	topNodes = disambiguateDuplicateOPDS2Nodes(topNodes)
+	for i := range inlineGroups {
+		inlineGroups[i] = disambiguateDuplicateOPDS2Nodes(inlineGroups[i])
+	}
 	return topNodes, inlineGroups
 }
 
@@ -210,7 +215,7 @@ func (b *opds2Builder) buildSearchNodes(doc opds2.Feed) []BrowseNode {
 	}
 	remaining := min(opds2MaxListNodes-len(nodes), opds2MaxPageNodes-len(nodes))
 	nodes = append(nodes, b.buildPublicationNodes(doc.Publications, remaining)...)
-	return nodes
+	return disambiguateDuplicateOPDS2Nodes(nodes)
 }
 
 func (b *opds2Builder) buildNavNodes(links []opds2.Link, limit int) []BrowseNode {
@@ -315,14 +320,122 @@ func (b *opds2Builder) publicationToItem(pub opds2.Publication) (FeedItem, bool)
 	if !ok {
 		return FeedItem{}, false
 	}
+	author := truncateUTF8(pub.Metadata.Author.Format(), maxFieldBytes)
 	itemKey := Sha256Hex(best.resolvedURL)[:24]
 	return FeedItem{
 		WorkRef:       b.feedID + "/" + itemKey,
 		Title:         title,
-		Subtitle:      truncateUTF8(pub.Metadata.Author.Format(), maxFieldBytes),
+		Subtitle:      author,
 		Language:      normalizeBCP47(pub.Metadata.Language.First()),
+		EditionDetail: buildOPDS2EditionDetail(pub, title, author),
 		DirectEPUBURL: best.resolvedURL,
 	}, true
+}
+
+func buildOPDS2EditionDetail(pub opds2.Publication, title, author string) string {
+	var parts []string
+	if sub := strings.TrimSpace(pub.Metadata.Subtitle.String()); sub != "" &&
+		!strings.EqualFold(sub, title) && !strings.EqualFold(sub, author) {
+		parts = append(parts, sub)
+	}
+	if tr := strings.TrimSpace(pub.Metadata.Translator.Format()); tr != "" && !strings.EqualFold(tr, author) {
+		parts = append(parts, "Trans. "+tr)
+	}
+	if il := strings.TrimSpace(pub.Metadata.Illustrator.Format()); il != "" && !strings.EqualFold(il, author) {
+		parts = append(parts, "Illus. "+il)
+	}
+	if ed := strings.TrimSpace(pub.Metadata.Editor.Format()); ed != "" && !strings.EqualFold(ed, author) {
+		parts = append(parts, "Ed. "+ed)
+	}
+	if pubName := strings.TrimSpace(pub.Metadata.Publisher.Format()); pubName != "" && !strings.EqualFold(pubName, author) {
+		parts = append(parts, pubName)
+	}
+	if yr := extractYear4(pub.Metadata.Published); yr != "" {
+		parts = append(parts, yr)
+	}
+	return truncateRunes(strings.Join(parts, " · "), opds2MaxEditionDetail)
+}
+
+func extractYear4(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 4 {
+		return ""
+	}
+	for i := 0; i+4 <= len(trimmed); i++ {
+		seg := trimmed[i : i+4]
+		if (seg[0] == '1' || seg[0] == '2') &&
+			seg[1] >= '0' && seg[1] <= '9' &&
+			seg[2] >= '0' && seg[2] <= '9' &&
+			seg[3] >= '0' && seg[3] <= '9' {
+			return seg
+		}
+	}
+	return ""
+}
+
+type opds2DupKey struct {
+	title  string
+	sub    string
+	detail string
+}
+
+func makeOPDS2DupKey(n BrowseNode) opds2DupKey {
+	return opds2DupKey{
+		title:  normalizeGroupPart(n.Title),
+		sub:    normalizeGroupPart(n.Subtitle),
+		detail: strings.ToLower(strings.TrimSpace(n.EditionDetail)),
+	}
+}
+
+func opds2DisambiguationTag(n BrowseNode, titleLangs map[string]map[string]struct{}) string {
+	tk := normalizeGroupPart(n.Title) + "\x00" + normalizeGroupPart(n.Subtitle)
+	if len(titleLangs[tk]) > 1 && n.Language != "" {
+		return n.Language
+	}
+	idx := strings.LastIndex(n.WorkID, "/")
+	if idx < 0 || idx+1 >= len(n.WorkID) {
+		return ""
+	}
+	suffix := n.WorkID[idx+1:]
+	if len(suffix) > 8 {
+		suffix = suffix[:8]
+	}
+	return "ed. " + suffix
+}
+
+func disambiguateDuplicateOPDS2Nodes(nodes []BrowseNode) []BrowseNode {
+	if len(nodes) < 2 {
+		return nodes
+	}
+	counts := make(map[opds2DupKey]int, len(nodes))
+	titleLangs := make(map[string]map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if n.Kind != "unit" {
+			continue
+		}
+		tk := normalizeGroupPart(n.Title) + "\x00" + normalizeGroupPart(n.Subtitle)
+		if titleLangs[tk] == nil {
+			titleLangs[tk] = make(map[string]struct{})
+		}
+		titleLangs[tk][strings.ToLower(strings.TrimSpace(n.Language))] = struct{}{}
+		counts[makeOPDS2DupKey(n)]++
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Kind != "unit" || counts[makeOPDS2DupKey(*n)] < 2 {
+			continue
+		}
+		tag := opds2DisambiguationTag(*n, titleLangs)
+		if tag == "" {
+			continue
+		}
+		if n.EditionDetail == "" {
+			n.EditionDetail = truncateRunes(tag, opds2MaxEditionDetail)
+		} else if !strings.Contains(strings.ToLower(n.EditionDetail), strings.ToLower(tag)) {
+			n.EditionDetail = truncateRunes(n.EditionDetail+" · "+tag, opds2MaxEditionDetail)
+		}
+	}
+	return nodes
 }
 
 func (b *opds2Builder) recordFeedItem(item FeedItem) {
@@ -531,6 +644,7 @@ func feedItemToBrowseNode(item FeedItem) BrowseNode {
 		WorkID:           item.WorkRef,
 		WorkTitle:        item.Title,
 		Language:         item.Language,
+		EditionDetail:    item.EditionDetail,
 		ContentType:      epubMIME,
 		ByteSizeEstimate: item.ByteSizeEstimate,
 		LibraryEntry:     &libTrue,
