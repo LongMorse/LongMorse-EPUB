@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: "npm"
+
+      - name: Install npm dependencies and build worker
+        run: |
+          npm ci
+          npm run build:worker
+
+      - name: Hygiene check
+        run: make hygiene
+
+      - name: Verify gofmt on HEAD
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify go vet on HEAD
+        run: go vet ./...
+
+      - name: Run golangci-lint (per-commit on PRs, full on HEAD)
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
+
+      - name: Check intermediate PR commits
+        if: github.event_name == 'pull_request'
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          commits=$(git rev-list --reverse "${base}..${head}")
+          for sha in $commits; do
+            if [ "$sha" = "$head" ]; then
+              continue
+            fi
+            git checkout --detach "$sha"
+            unformatted=$(gofmt -l .)
+            if [ -n "$unformatted" ]; then
+              echo "Unformatted Go files at commit $sha:"
+              echo "$unformatted"
+              exit 1
+            fi
+            npm run build:worker
+            go vet ./...
+            golangci-lint run --new-from-rev="${sha}^" ./...
+          done
+          git checkout --detach "$head"
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: "npm"
+
+      - name: Install npm dependencies and build worker
+        run: |
+          npm ci
+          npm run build:worker
+
+      - name: Run Go unit tests
+        run: go test -race -count=1 -cover ./...
+
+      - name: Run TypeScript typecheck and tests
+        run: |
+          npm run typecheck
+          npm run test:coverage
+
+      - name: Build static binaries
+        run: make build
