@@ -15,15 +15,13 @@ import (
 	"github.com/LongMorse/LongMorse-EPUB/internal/feeds"
 )
 
-func TestCacheBrowseItemsEPUBIsolationAndSelfHealing(t *testing.T) {
-	now := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
-
+func newTestCache(t *testing.T, maxBytes int64, inactiveTTL time.Duration, clock func() time.Time) (*Cache, string) {
+	t.Helper()
 	rootDir := t.TempDir()
 	c, err := New(Options{
 		RootDir:     rootDir,
-		MaxBytes:    20 * 1024 * 1024,
-		InactiveTTL: 24 * time.Hour,
+		MaxBytes:    maxBytes,
+		InactiveTTL: inactiveTTL,
 		Now:         clock,
 	})
 	if err != nil {
@@ -34,8 +32,11 @@ func TestCacheBrowseItemsEPUBIsolationAndSelfHealing(t *testing.T) {
 			t.Errorf("close cache: %v", err)
 		}
 	})
+	return c, rootDir
+}
 
-	// 1. Browse cache write/read/304 touch + permission check (0755/0644).
+func assertBrowseCacheRoundTrip(t *testing.T, c *Cache, rootDir string, now *time.Time) {
+	t.Helper()
 	page1 := feeds.ParsedPage{
 		SchemaVersion: 1,
 		Items: []feeds.FeedItem{
@@ -55,26 +56,17 @@ func TestCacheBrowseItemsEPUBIsolationAndSelfHealing(t *testing.T) {
 		t.Fatalf("unexpected browse file mode: err=%v mode=%v", err, info)
 	}
 
-	now = now.Add(2 * time.Hour)
+	*now = now.Add(2 * time.Hour)
 	if _, _, freshAfter, hitAfter := c.GetBrowse("gutenberg-popular", "p1", time.Hour); !hitAfter || freshAfter {
 		t.Fatalf("expected stale hit after TTL, got hit=%v fresh=%v", hitAfter, freshAfter)
 	}
 	if touched, err := c.TouchBrowseConditional("gutenberg-popular", "p1", `"e2"`, ""); err != nil || touched.ETag != `"e2"` {
 		t.Fatalf("TouchBrowseConditional: (%+v, %v)", touched, err)
 	}
+}
 
-	// 2. Persistent generic item index isolated in single per-feed JSON file.
-	itemKey := strings.Repeat("a", 24)
-	if err := c.UpsertFeedItems("custom-feed", []feeds.FeedItem{
-		{WorkRef: "custom-feed/" + itemKey, Title: "Book", DirectEPUBURL: "https://books.example.org/1.epub"},
-	}); err != nil {
-		t.Fatalf("UpsertFeedItems: %v", err)
-	}
-	if u, ok := c.ResolveFeedItemURL("custom-feed", itemKey); !ok || u != "https://books.example.org/1.epub" {
-		t.Fatalf("ResolveFeedItemURL = (%q, %v)", u, ok)
-	}
-
-	// 3. EPUB atomic commit, FD open/stream, corrupt self-healing, and symlink escape rejection.
+func assertEPUBCommitCorruptAndSymlink(t *testing.T, c *Cache, rootDir string) {
+	t.Helper()
 	tf, tmpName, err := c.CreateTempEPUBFile("gutenberg")
 	if err != nil {
 		t.Fatalf("CreateTempEPUBFile: %v", err)
@@ -101,7 +93,6 @@ func TestCacheBrowseItemsEPUBIsolationAndSelfHealing(t *testing.T) {
 		t.Fatalf("close opened EPUB: %v", err)
 	}
 
-	// Corrupt EPUB self-heals on read (returns false and deletes broken file).
 	epubPath := filepath.Join(rootDir, "epubs", "gutenberg", "1342.epub")
 	if err := os.WriteFile(epubPath, []byte("HTML not zip"), 0o644); err != nil {
 		t.Fatalf("corrupt epub: %v", err)
@@ -113,7 +104,6 @@ func TestCacheBrowseItemsEPUBIsolationAndSelfHealing(t *testing.T) {
 		t.Fatalf("expected corrupt EPUB unlinked, got err=%v", err)
 	}
 
-	// Symlink escape inside root fails OpenEPUB.
 	outsideFile := filepath.Join(t.TempDir(), "secret.epub")
 	if err := os.WriteFile(outsideFile, []byte("PK\x03\x04secret"), 0o644); err != nil {
 		t.Fatalf("write outside: %v", err)
@@ -126,27 +116,27 @@ func TestCacheBrowseItemsEPUBIsolationAndSelfHealing(t *testing.T) {
 	}
 }
 
-func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
+func TestCacheBrowseItemsEPUBIsolationAndSelfHealing(t *testing.T) {
 	now := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
+	c, rootDir := newTestCache(t, 20*1024*1024, 24*time.Hour, func() time.Time { return now })
 
-	rootDir := t.TempDir()
-	c, err := New(Options{
-		RootDir:     rootDir,
-		MaxBytes:    25,
-		InactiveTTL: 2 * time.Hour,
-		Now:         clock,
-	})
-	if err != nil {
-		t.Fatalf("New cache: %v", err)
+	assertBrowseCacheRoundTrip(t, c, rootDir, &now)
+
+	itemKey := strings.Repeat("a", 24)
+	if err := c.UpsertFeedItems("custom-feed", []feeds.FeedItem{
+		{WorkRef: "custom-feed/" + itemKey, Title: "Book", DirectEPUBURL: "https://books.example.org/1.epub"},
+	}); err != nil {
+		t.Fatalf("UpsertFeedItems: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := c.Close(); err != nil {
-			t.Errorf("close cache: %v", err)
-		}
-	})
+	if u, ok := c.ResolveFeedItemURL("custom-feed", itemKey); !ok || u != "https://books.example.org/1.epub" {
+		t.Fatalf("ResolveFeedItemURL = (%q, %v)", u, ok)
+	}
 
-	// Commit two 16-byte EPUBs sequentially -> MaxBytes=25 evicts oldest (1).
+	assertEPUBCommitCorruptAndSymlink(t, c, rootDir)
+}
+
+func assertEPUBLRUEviction(t *testing.T, c *Cache, now *time.Time) {
+	t.Helper()
 	for i := range 2 {
 		tf, tmp, err := c.CreateTempEPUBFile("gutenberg")
 		if err != nil {
@@ -161,7 +151,7 @@ func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("commit %d: %v", i+1, err)
 		}
-		now = now.Add(time.Minute)
+		*now = now.Add(time.Minute)
 	}
 	if _, _, ok := c.OpenEPUB("gutenberg", "1"); ok {
 		t.Fatalf("expected EPUB 1 evicted by LRU")
@@ -171,8 +161,10 @@ func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
 	} else if err := f2.Close(); err != nil {
 		t.Fatalf("close f2: %v", err)
 	}
+}
 
-	// Orphan temp sweep.
+func assertOrphanTempSweep(t *testing.T, c *Cache, rootDir string, now time.Time) {
+	t.Helper()
 	orphanFile, orphanName, err := c.CreateTempEPUBFile("gutenberg")
 	if err != nil {
 		t.Fatalf("orphan temp: %v", err)
@@ -191,8 +183,10 @@ func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
 	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
 		t.Fatalf("expected orphan temp deleted, err=%v", err)
 	}
+}
 
-	// Search LRU normalized keys + NegativeCache + PassthroughTracker cleanup.
+func assertSearchNegCacheAndPassthrough(t *testing.T, c *Cache, rootDir string, now *time.Time, clock func() time.Time) {
+	t.Helper()
 	sc := NewSearchCache(clock)
 	sc.PutPage(ScopedSearchCacheKey("gutenberg", "  Pride  AND  Prejudice ", nil, "p2"), feeds.ParsedPage{Items: []feeds.FeedItem{{WorkRef: "gutenberg/1342", Title: "P"}}})
 	if _, fresh, ok := sc.GetPage(ScopedSearchCacheKey("gutenberg-popular", "pride and prejudice", nil, "p2"), time.Hour); !ok || !fresh {
@@ -204,7 +198,7 @@ func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
 	if e, ok := nc.Get("gutenberg/999999"); !ok || e.StatusCode != 404 {
 		t.Fatalf("expected negative cache hit, got %+v ok=%v", e, ok)
 	}
-	now = now.Add(6 * time.Minute)
+	*now = now.Add(6 * time.Minute)
 	if _, ok := nc.Get("gutenberg/999999"); ok {
 		t.Fatalf("expected negative cache entry expired")
 	}
@@ -229,6 +223,16 @@ func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
 	if _, err := os.Stat(ptPath); !os.IsNotExist(err) {
 		t.Fatalf("expected temp unlinked at refcount 0, err=%v", err)
 	}
+}
+
+func TestEPUBPruneSweepSearchLRUAndPassthrough(t *testing.T) {
+	now := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	c, rootDir := newTestCache(t, 25, 2*time.Hour, clock)
+
+	assertEPUBLRUEviction(t, c, &now)
+	assertOrphanTempSweep(t, c, rootDir, now)
+	assertSearchNegCacheAndPassthrough(t, c, rootDir, &now, clock)
 }
 
 func TestScopedSearchKeyAndUpsertSkipWrite(t *testing.T) {
@@ -280,6 +284,68 @@ func TestScopedSearchKeyAndUpsertSkipWrite(t *testing.T) {
 	}
 }
 
+func runCacheConcurrencyEPUBStep(t *testing.T, c *Cache, feedID string, i int) {
+	t.Helper()
+	itemID := fmt.Sprintf("%024d", i)
+	if tf, tmp, tErr := c.CreateTempEPUBFile(feedID); tErr == nil {
+		if _, wErr := tf.Write([]byte("PK\x03\x04concurrent-epub")); wErr != nil {
+			t.Errorf("Write temp: %v", wErr)
+		}
+		if cErr := c.CommitTempEPUB(feedID, tmp, itemID, tf, EPUBMeta{
+			WorkRef:    feedID + "/" + itemID,
+			SourceHost: "catalog.example",
+			SizeBytes:  19,
+		}); cErr != nil && !errors.Is(cErr, errCacheClosed) {
+			t.Errorf("CommitTempEPUB: %v", cErr)
+		}
+	}
+	if ef, _, ok := c.OpenEPUB(feedID, itemID); ok {
+		if closeErr := ef.Close(); closeErr != nil {
+			t.Errorf("Close opened EPUB: %v", closeErr)
+		}
+	}
+	if sErr := c.SweepOrphanTempFiles(time.Minute); sErr != nil && !errors.Is(sErr, errCacheClosed) {
+		t.Errorf("SweepOrphanTempFiles: %v", sErr)
+	}
+	if prErr := c.Prune(); prErr != nil && !errors.Is(prErr, errCacheClosed) {
+		t.Errorf("Prune: %v", prErr)
+	}
+}
+
+func runCacheConcurrencyStep(t *testing.T, c *Cache, feedID string, i int) {
+	t.Helper()
+	key := fmt.Sprintf("p%d", i%5)
+	if _, pErr := c.PutBrowse(feedID, key, feeds.ParsedPage{
+		CanonicalURL: "https://catalog.example/" + key,
+		Items:        []feeds.FeedItem{{WorkRef: feedID + "/" + strings.Repeat("a", 24), Title: "T"}},
+	}, "", ""); pErr != nil && !errors.Is(pErr, errCacheClosed) {
+		t.Errorf("PutBrowse: %v", pErr)
+	}
+	_, _, _, _ = c.GetBrowse(feedID, key, time.Hour)
+	if uErr := c.UpsertFeedItems(feedID, []feeds.FeedItem{{
+		WorkRef:       feedID + "/" + strings.Repeat("a", 24),
+		Title:         "T",
+		DirectEPUBURL: "https://catalog.example/book.epub",
+	}}); uErr != nil && !errors.Is(uErr, errCacheClosed) {
+		t.Errorf("UpsertFeedItems: %v", uErr)
+	}
+	_, _ = c.ResolveFeedItemURL(feedID, strings.Repeat("a", 24))
+	runCacheConcurrencyEPUBStep(t, c, feedID, i)
+}
+
+func runCacheConcurrencyWorker(t *testing.T, ctx context.Context, c *Cache, worker int) {
+	t.Helper()
+	feedID := fmt.Sprintf("f%d", worker%2)
+	for i := range 25 {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		runCacheConcurrencyStep(t, c, feedID, i)
+	}
+}
+
 func TestPartitionedCacheConcurrencyAndCloseDeadline(t *testing.T) {
 	c, err := New(Options{
 		RootDir:  t.TempDir(),
@@ -297,54 +363,7 @@ func TestPartitionedCacheConcurrencyAndCloseDeadline(t *testing.T) {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			for i := range 25 {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-				feedID := fmt.Sprintf("f%d", worker%2)
-				key := fmt.Sprintf("p%d", i%5)
-				if _, pErr := c.PutBrowse(feedID, key, feeds.ParsedPage{
-					CanonicalURL: "https://catalog.example/" + key,
-					Items:        []feeds.FeedItem{{WorkRef: feedID + "/" + strings.Repeat("a", 24), Title: "T"}},
-				}, "", ""); pErr != nil && !errors.Is(pErr, errCacheClosed) {
-					t.Errorf("PutBrowse: %v", pErr)
-				}
-				_, _, _, _ = c.GetBrowse(feedID, key, time.Hour)
-				if uErr := c.UpsertFeedItems(feedID, []feeds.FeedItem{{
-					WorkRef:       feedID + "/" + strings.Repeat("a", 24),
-					Title:         "T",
-					DirectEPUBURL: "https://catalog.example/book.epub",
-				}}); uErr != nil && !errors.Is(uErr, errCacheClosed) {
-					t.Errorf("UpsertFeedItems: %v", uErr)
-				}
-				_, _ = c.ResolveFeedItemURL(feedID, strings.Repeat("a", 24))
-
-				if tf, tmp, tErr := c.CreateTempEPUBFile(feedID); tErr == nil {
-					if _, wErr := tf.Write([]byte("PK\x03\x04concurrent-epub")); wErr != nil {
-						t.Errorf("Write temp: %v", wErr)
-					}
-					if cErr := c.CommitTempEPUB(feedID, tmp, fmt.Sprintf("%024d", i), tf, EPUBMeta{
-						WorkRef:    feedID + "/" + fmt.Sprintf("%024d", i),
-						SourceHost: "catalog.example",
-						SizeBytes:  19,
-					}); cErr != nil && !errors.Is(cErr, errCacheClosed) {
-						t.Errorf("CommitTempEPUB: %v", cErr)
-					}
-				}
-				if ef, _, ok := c.OpenEPUB(feedID, fmt.Sprintf("%024d", i)); ok {
-					if closeErr := ef.Close(); closeErr != nil {
-						t.Errorf("Close opened EPUB: %v", closeErr)
-					}
-				}
-				if sErr := c.SweepOrphanTempFiles(time.Minute); sErr != nil && !errors.Is(sErr, errCacheClosed) {
-					t.Errorf("SweepOrphanTempFiles: %v", sErr)
-				}
-				if prErr := c.Prune(); prErr != nil && !errors.Is(prErr, errCacheClosed) {
-					t.Errorf("Prune: %v", prErr)
-				}
-			}
+			runCacheConcurrencyWorker(t, ctx, c, worker)
 		}(g)
 	}
 

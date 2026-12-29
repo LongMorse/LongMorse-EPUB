@@ -8,7 +8,8 @@ import (
 	"testing"
 )
 
-func TestCursorsAndGutenbergURLBuilders(t *testing.T) {
+func assertGutenbergCursors(t *testing.T) {
+	t.Helper()
 	if n, err := ParseGutenbergCursor(""); err != nil || n != 1 {
 		t.Fatalf("empty cursor = (%d, %v), want (1, nil)", n, err)
 	}
@@ -20,7 +21,10 @@ func TestCursorsAndGutenbergURLBuilders(t *testing.T) {
 			t.Fatalf("expected ErrInvalidCursor for %q, got %v", bad, err)
 		}
 	}
+}
 
+func assertOffsetCursors(t *testing.T) {
+	t.Helper()
 	if off, err := ParseOffsetCursor(""); err != nil || off != 0 {
 		t.Fatalf("empty offset cursor = (%d, %v), want (0, nil)", off, err)
 	}
@@ -32,7 +36,10 @@ func TestCursorsAndGutenbergURLBuilders(t *testing.T) {
 			t.Fatalf("expected ErrInvalidCursor for %q, got %v", bad, err)
 		}
 	}
+}
 
+func assertGutenbergURLBuilders(t *testing.T) {
+	t.Helper()
 	u1, err := BuildGutenbergPageURL("https://www.gutenberg.org/ebooks/search.opds/?sort_order=downloads&start_index=26", 1)
 	if err != nil || u1 != "https://www.gutenberg.org/ebooks/search.opds/?sort_order=downloads" {
 		t.Fatalf("page 1 URL = %q, err=%v", u1, err)
@@ -45,6 +52,12 @@ func TestCursorsAndGutenbergURLBuilders(t *testing.T) {
 	if su != "https://www.gutenberg.org/ebooks/search.opds/?query=metamorphosis&start_index=26" {
 		t.Fatalf("search URL = %q", su)
 	}
+}
+
+func TestCursorsAndGutenbergURLBuilders(t *testing.T) {
+	assertGutenbergCursors(t)
+	assertOffsetCursors(t)
+	assertGutenbergURLBuilders(t)
 }
 
 func TestParseGutenbergOPDS(t *testing.T) {
@@ -158,6 +171,105 @@ func TestParseGenericAtomAndRSSAndSlice(t *testing.T) {
 	}
 }
 
+func assertOPDS2BrowseResult(t *testing.T, page ParsedPage, dropped map[string]int) {
+	t.Helper()
+	if dropped["evil.example"] != 1 {
+		t.Fatalf("expected evil.example dropped count=1, got %v", dropped)
+	}
+	if page.Search == nil || page.Search.QueryParam != "query" || len(page.Search.Fields) != 1 || page.Search.Fields[0].Name != "author" {
+		t.Fatalf("unexpected Search descriptor: %+v", page.Search)
+	}
+	if !strings.HasPrefix(page.NextCursor, "n/cat1/") || len(page.NextCursor) != 29 {
+		t.Fatalf("unexpected NextCursor %q", page.NextCursor)
+	}
+	if len(page.Nodes) != 4 {
+		t.Fatalf("expected 4 browse nodes, got %d: %+v", len(page.Nodes), page.Nodes)
+	}
+	if page.Nodes[1].ID != "n/cat1/"+Sha256Hex("https://catalog.example/collections/featured.json")[:22] {
+		t.Fatalf("expected remote self group precedence, got %+v", page.Nodes[1])
+	}
+	if page.Nodes[2].ID != "g/cat1/root/0" || len(page.InlineGroups) != 1 || len(page.InlineGroups[0]) != 2 {
+		t.Fatalf("unexpected inline groups: node=%+v groups=%+v", page.Nodes[2], page.InlineGroups)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("expected 2 FeedItems (inline + top), got %+v", page.Items)
+	}
+	if page.Items[0].DirectEPUBURL != "https://cdn.example/inline.epub" || page.Items[1].DirectEPUBURL != "https://cdn.example/top.epub" {
+		t.Fatalf("unexpected ranked EPUB URLs: %+v", page.Items)
+	}
+	if len(page.Facets) != 1 || len(page.Facets[0].Options) != 2 || *page.Facets[0].Options[0].Count != 42 || !*page.Facets[0].Options[0].Active || !*page.Facets[0].Options[1].Active {
+		t.Fatalf("unexpected facets: %+v", page.Facets)
+	}
+}
+
+func assertOPDS2SearchFlattenAndDisallowedHost(t *testing.T, raw []byte, allowed map[string]struct{}) {
+	t.Helper()
+	searchPage, _, err := ParseOPDS2Page("cat1", "https://catalog.example/search?query=test", "", raw, allowed)
+	if err != nil {
+		t.Fatalf("ParseOPDS2Page search: %v", err)
+	}
+	if len(searchPage.InlineGroups) != 0 {
+		t.Fatalf("expected empty InlineGroups in search mode, got %+v", searchPage.InlineGroups)
+	}
+	for _, n := range searchPage.Nodes {
+		if strings.HasPrefix(n.ID, "g/") {
+			t.Fatalf("unexpected g/ token in search mode: %+v", n)
+		}
+	}
+	if len(searchPage.Nodes) != 5 {
+		t.Fatalf("expected 5 flattened nodes in search mode, got %d", len(searchPage.Nodes))
+	}
+
+	badSearchRaw := []byte(`{
+		"metadata": {"title": "Catalog"},
+		"links": [
+			{"rel": "search", "href": "https://evil.example/search{?query}", "type": "application/opds+json", "templated": true},
+			{"rel": "next", "href": "/next.json", "type": "application/opds+json"}
+		]
+	}`)
+	badSearchPage, badSearchDropped, err := ParseOPDS2Page("cat1", "https://catalog.example/root", "root", badSearchRaw, allowed)
+	if err != nil {
+		t.Fatalf("ParseOPDS2Page disallowed search host failed page: %v", err)
+	}
+	if badSearchPage.Search != nil || badSearchDropped["evil.example"] != 1 || badSearchPage.NextCursor == "" {
+		t.Fatalf("expected omitted Search + preserved NextCursor on empty page, got page=%+v dropped=%v", badSearchPage, badSearchDropped)
+	}
+}
+
+func assertOPDS2BudgetCap(t *testing.T, allowed map[string]struct{}) {
+	t.Helper()
+	var groupPubs []map[string]any
+	for i := range 250 {
+		groupPubs = append(groupPubs, map[string]any{
+			"metadata": map[string]any{"title": fmt.Sprintf("Inline %d", i)},
+			"links":    []map[string]any{{"rel": opds2OpenAccessRel, "href": fmt.Sprintf("/g%d.epub", i), "type": epubMIME}},
+		})
+	}
+	var topPubs []map[string]any
+	for i := range 250 {
+		topPubs = append(topPubs, map[string]any{
+			"metadata": map[string]any{"title": fmt.Sprintf("Top %d", i)},
+			"links":    []map[string]any{{"rel": opds2OpenAccessRel, "href": fmt.Sprintf("/t%d.epub", i), "type": epubMIME}},
+		})
+	}
+	budgetRaw, err := json.Marshal(map[string]any{
+		"metadata":     map[string]any{"title": "Budget"},
+		"groups":       []map[string]any{{"metadata": map[string]any{"title": "G1"}, "publications": groupPubs}},
+		"publications": topPubs,
+	})
+	if err != nil {
+		t.Fatalf("marshal budget fixture: %v", err)
+	}
+	budgetPage, _, err := ParseOPDS2Page("cat1", "https://catalog.example/budget", "root", budgetRaw, allowed)
+	if err != nil {
+		t.Fatalf("ParseOPDS2Page budget: %v", err)
+	}
+	// G1 takes 1 top node + 200 inline children = 201, leaving 199 for top-level publications -> 200 top Nodes, 200 inline, total=400.
+	if len(budgetPage.Nodes) != 200 || len(budgetPage.InlineGroups[0]) != 200 {
+		t.Fatalf("expected (top=200, inline=200), got (%d, %d)", len(budgetPage.Nodes), len(budgetPage.InlineGroups[0]))
+	}
+}
+
 func TestParseOPDS2PageBrowseSearchFacetsAndBudgets(t *testing.T) {
 	allowed := map[string]struct{}{
 		"catalog.example": {},
@@ -232,100 +344,9 @@ func TestParseOPDS2PageBrowseSearchFacetsAndBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseOPDS2Page browse: %v", err)
 	}
-	if dropped["evil.example"] != 1 {
-		t.Fatalf("expected evil.example dropped count=1, got %v", dropped)
-	}
-	if page.Search == nil || page.Search.QueryParam != "query" || len(page.Search.Fields) != 1 || page.Search.Fields[0].Name != "author" {
-		t.Fatalf("unexpected Search descriptor: %+v", page.Search)
-	}
-	if !strings.HasPrefix(page.NextCursor, "n/cat1/") || len(page.NextCursor) != 29 {
-		t.Fatalf("unexpected NextCursor %q", page.NextCursor)
-	}
-	// Expect 4 top nodes: Popular (n/...), Remote Self (n/...), Inline Picks (g/cat1/root/0), Top Book (cat1/...).
-	if len(page.Nodes) != 4 {
-		t.Fatalf("expected 4 browse nodes, got %d: %+v", len(page.Nodes), page.Nodes)
-	}
-	if page.Nodes[1].ID != "n/cat1/"+Sha256Hex("https://catalog.example/collections/featured.json")[:22] {
-		t.Fatalf("expected remote self group precedence, got %+v", page.Nodes[1])
-	}
-	if page.Nodes[2].ID != "g/cat1/root/0" || len(page.InlineGroups) != 1 || len(page.InlineGroups[0]) != 2 {
-		t.Fatalf("unexpected inline groups: node=%+v groups=%+v", page.Nodes[2], page.InlineGroups)
-	}
-	// Both inline EPUB and top-level EPUB must appear in page.Items for /v1/content resolution.
-	if len(page.Items) != 2 {
-		t.Fatalf("expected 2 FeedItems (inline + top), got %+v", page.Items)
-	}
-	if page.Items[0].DirectEPUBURL != "https://cdn.example/inline.epub" || page.Items[1].DirectEPUBURL != "https://cdn.example/top.epub" {
-		t.Fatalf("unexpected ranked EPUB URLs: %+v", page.Items)
-	}
-	if len(page.Facets) != 1 || len(page.Facets[0].Options) != 2 || *page.Facets[0].Options[0].Count != 42 || !*page.Facets[0].Options[0].Active || !*page.Facets[0].Options[1].Active {
-		t.Fatalf("unexpected facets: %+v", page.Facets)
-	}
-
-	// Search mode flattens inline groups directly into Nodes (no g/ synthetic nodes).
-	searchPage, _, err := ParseOPDS2Page("cat1", "https://catalog.example/search?query=test", "", raw, allowed)
-	if err != nil {
-		t.Fatalf("ParseOPDS2Page search: %v", err)
-	}
-	if len(searchPage.InlineGroups) != 0 {
-		t.Fatalf("expected empty InlineGroups in search mode, got %+v", searchPage.InlineGroups)
-	}
-	for _, n := range searchPage.Nodes {
-		if strings.HasPrefix(n.ID, "g/") {
-			t.Fatalf("unexpected g/ token in search mode: %+v", n)
-		}
-	}
-	if len(searchPage.Nodes) != 5 {
-		t.Fatalf("expected 5 flattened nodes in search mode, got %d", len(searchPage.Nodes))
-	}
-
-	// Disallowed search template host is logged (dropped) and Search omitted without failing the page.
-	badSearchRaw := []byte(`{
-		"metadata": {"title": "Catalog"},
-		"links": [
-			{"rel": "search", "href": "https://evil.example/search{?query}", "type": "application/opds+json", "templated": true},
-			{"rel": "next", "href": "/next.json", "type": "application/opds+json"}
-		]
-	}`)
-	badSearchPage, badSearchDropped, err := ParseOPDS2Page("cat1", "https://catalog.example/root", "root", badSearchRaw, allowed)
-	if err != nil {
-		t.Fatalf("ParseOPDS2Page disallowed search host failed page: %v", err)
-	}
-	if badSearchPage.Search != nil || badSearchDropped["evil.example"] != 1 || badSearchPage.NextCursor == "" {
-		t.Fatalf("expected omitted Search + preserved NextCursor on empty page, got page=%+v dropped=%v", badSearchPage, badSearchDropped)
-	}
-
-	// Budget enforcement: InlineGroups allocated before top-level publications under 400 total cap.
-	var groupPubs []map[string]any
-	for i := range 250 {
-		groupPubs = append(groupPubs, map[string]any{
-			"metadata": map[string]any{"title": fmt.Sprintf("Inline %d", i)},
-			"links":    []map[string]any{{"rel": opds2OpenAccessRel, "href": fmt.Sprintf("/g%d.epub", i), "type": epubMIME}},
-		})
-	}
-	var topPubs []map[string]any
-	for i := range 250 {
-		topPubs = append(topPubs, map[string]any{
-			"metadata": map[string]any{"title": fmt.Sprintf("Top %d", i)},
-			"links":    []map[string]any{{"rel": opds2OpenAccessRel, "href": fmt.Sprintf("/t%d.epub", i), "type": epubMIME}},
-		})
-	}
-	budgetRaw, err := json.Marshal(map[string]any{
-		"metadata":     map[string]any{"title": "Budget"},
-		"groups":       []map[string]any{{"metadata": map[string]any{"title": "G1"}, "publications": groupPubs}},
-		"publications": topPubs,
-	})
-	if err != nil {
-		t.Fatalf("marshal budget fixture: %v", err)
-	}
-	budgetPage, _, err := ParseOPDS2Page("cat1", "https://catalog.example/budget", "root", budgetRaw, allowed)
-	if err != nil {
-		t.Fatalf("ParseOPDS2Page budget: %v", err)
-	}
-	// G1 takes 1 top node + 200 inline children = 201, leaving 199 for top-level publications -> 200 top Nodes, 200 inline, total=400.
-	if len(budgetPage.Nodes) != 200 || len(budgetPage.InlineGroups[0]) != 200 {
-		t.Fatalf("expected (top=200, inline=200), got (%d, %d)", len(budgetPage.Nodes), len(budgetPage.InlineGroups[0]))
-	}
+	assertOPDS2BrowseResult(t, page, dropped)
+	assertOPDS2SearchFlattenAndDisallowedHost(t, raw, allowed)
+	assertOPDS2BudgetCap(t, allowed)
 }
 
 func TestOPDS2EditionDetailAndDisambiguation(t *testing.T) {
@@ -387,9 +408,8 @@ func TestOPDS2EditionDetailAndDisambiguation(t *testing.T) {
 	}
 }
 
-func TestGutenbergGroupAndDetailParsing(t *testing.T) {
-	t.Parallel()
-
+func assertGutenbergGroupIDsAndNodes(t *testing.T) {
+	t.Helper()
 	ids, ok := ParseGutenbergGroupID("gutenberg-group/19337,24022,30368")
 	if !ok || len(ids) != 3 || ids[0] != "19337" || ids[1] != "24022" || ids[2] != "30368" {
 		t.Fatalf("ParseGutenbergGroupID valid = (%v, %v), want ([19337 24022 30368], true)", ids, ok)
@@ -414,7 +434,10 @@ func TestGutenbergGroupAndDetailParsing(t *testing.T) {
 	if nodes[1].Kind != "unit" || nodes[1].ID != "gutenberg/1342" {
 		t.Fatalf("expected unique unit node second, got %+v", nodes[1])
 	}
+}
 
+func assertGutenbergDetailParsing(t *testing.T) {
+	t.Helper()
 	detailXML := []byte(`<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
 <entry>
@@ -473,4 +496,10 @@ func TestGutenbergGroupAndDetailParsing(t *testing.T) {
 	if _, ok := DetailToBrowseNode(soundDetail); ok {
 		t.Fatalf("expected Category: Sound / non-EPUB detail to be filtered out")
 	}
+}
+
+func TestGutenbergGroupAndDetailParsing(t *testing.T) {
+	t.Parallel()
+	assertGutenbergGroupIDsAndNodes(t)
+	assertGutenbergDetailParsing(t)
 }

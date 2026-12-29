@@ -41,54 +41,67 @@ func mustWriteTestHTTP(t *testing.T, w http.ResponseWriter, body string) {
 	}
 }
 
-func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
+type cliRunFunc func(args ...string) (int, string, string)
+
+func newProbeCLITestServer(t *testing.T) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/redirect-start":
-			http.Redirect(w, r, "https://cdn.example/opds2-root.json", http.StatusFound)
-		case "/opds2-root.json":
-			w.Header().Set("Content-Type", "application/opds+json")
-			mustWriteTestHTTP(t, w, `{
+		serveProbeCLIFixture(t, w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func serveProbeCLIFixture(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	switch r.URL.Path {
+	case "/redirect-start":
+		http.Redirect(w, r, "https://cdn.example/opds2-root.json", http.StatusFound)
+	case "/opds2-root.json":
+		w.Header().Set("Content-Type", "application/opds+json")
+		mustWriteTestHTTP(t, w, `{
 				"metadata":{"title":"OPDS2 Root"},
 				"links":[{"rel":"search","href":"/search{?query,author}","type":"application/opds+json","templated":true}],
 				"navigation":[{"title":"All","href":"/all.json","type":"application/opds+json"}],
 				"groups":[{"metadata":{"title":"Featured"},"publications":[{"metadata":{"title":"G Book"},"links":[{"rel":"http://opds-spec.org/acquisition/open-access","href":"https://dl.example/b1.epub","type":"application/epub+zip"}]}]}]
 			}`)
-		case "/opds2-navonly.json":
-			w.Header().Set("Content-Type", "application/opds+json")
-			mustWriteTestHTTP(t, w, `{
+	case "/opds2-navonly.json":
+		w.Header().Set("Content-Type", "application/opds+json")
+		mustWriteTestHTTP(t, w, `{
 				"metadata":{"title":"Nav Root"},
 				"navigation":[{"title":"Browse","href":"/browse.json","type":"application/opds+json"}]
 			}`)
-		case "/opds2-same-title.json":
-			w.Header().Set("Content-Type", "application/opds+json")
-			mustWriteTestHTTP(t, w, `{
+	case "/opds2-same-title.json":
+		w.Header().Set("Content-Type", "application/opds+json")
+		mustWriteTestHTTP(t, w, `{
 				"metadata":{"title":"OPDS2 Root"},
 				"navigation":[{"title":"Browse","href":"/browse.json","type":"application/opds+json"}]
 			}`)
-		case "/ebooks/search.opds/":
-			w.Header().Set("Content-Type", "application/atom+xml")
-			mustWriteTestHTTP(t, w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>https://www.gutenberg.org/ebooks/1342.opds</id><title>Pride</title></entry></feed>`)
-		case "/feed.xml":
-			w.Header().Set("Content-Type", "application/atom+xml")
-			mustWriteTestHTTP(t, w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>u1</id><title>A1</title><link rel="enclosure" type="application/epub+zip" href="https://files.example/1.epub"/></entry></feed>`)
-		case "/bad.html":
-			w.Header().Set("Content-Type", "text/html")
-			mustWriteTestHTTP(t, w, `<html>not a feed</html>`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
+	case "/ebooks/search.opds/":
+		w.Header().Set("Content-Type", "application/atom+xml")
+		mustWriteTestHTTP(t, w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>https://www.gutenberg.org/ebooks/1342.opds</id><title>Pride</title></entry></feed>`)
+	case "/feed.xml":
+		w.Header().Set("Content-Type", "application/atom+xml")
+		mustWriteTestHTTP(t, w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>u1</id><title>A1</title><link rel="enclosure" type="application/epub+zip" href="https://files.example/1.epub"/></entry></feed>`)
+	case "/bad.html":
+		w.Header().Set("Content-Type", "text/html")
+		mustWriteTestHTTP(t, w, `<html>not a feed</html>`)
+	default:
+		http.NotFound(w, r)
+	}
+}
 
-	run := func(args ...string) (int, string, string) {
+func makeCLIRunner(srv *httptest.Server) cliRunFunc {
+	return func(args ...string) (int, string, string) {
 		var outBuf, errBuf bytes.Buffer
 		r := cliRunner{stdout: &outBuf, stderr: &errBuf, rt: &rewriteProbeRT{srv: srv}}
 		code := r.execute(context.Background(), args)
 		return code, outBuf.String(), errBuf.String()
 	}
+}
 
-	// Usage errors -> exit 2.
+func assertProbeUsageErrors(t *testing.T, run cliRunFunc) {
+	t.Helper()
 	for _, badArgs := range [][]string{
 		{"probe"},
 		{"probe", "--json", "--report-json", "https://edge.example/redirect-start"},
@@ -101,8 +114,10 @@ func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
 			t.Fatalf("expected exit 2 for %v, got %d", badArgs, code)
 		}
 	}
+}
 
-	// probe --report-json emits diagnostic ProbeReport JSON.
+func assertProbeReportAndDirectFeeds(t *testing.T, run cliRunFunc) {
+	t.Helper()
 	code, outStr, _ := run("probe", "--report-json", "https://edge.example/redirect-start")
 	if code != 0 {
 		t.Fatalf("probe --report-json exit=%d out=%s", code, outStr)
@@ -119,7 +134,6 @@ func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
 		t.Fatalf("allowedHosts = %v, want %v", rep.AllowedHosts, wantHosts)
 	}
 
-	// probe --json emits directly valid feeds.json that passes validate-feeds --live verbatim.
 	feedsCode, feedsOut, _ := run("probe", "--json", "https://edge.example/redirect-start")
 	if feedsCode != 0 {
 		t.Fatalf("probe --json exit=%d out=%s", feedsCode, feedsOut)
@@ -135,13 +149,14 @@ func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
 		t.Fatalf("probe --json output failed validate-feeds --live: code=%d out=%s err=%s", vCode, vOut, vErr)
 	}
 
-	// Text output prints copy-pasteable Suggested feeds.json entry using feedUrl.
 	textCode, textOut, _ := run("probe", "https://edge.example/redirect-start")
 	if textCode != 0 || !strings.Contains(textOut, "Suggested feeds.json entry:") || !strings.Contains(textOut, `"feedUrl"`) {
 		t.Fatalf("expected Suggested feeds.json entry with feedUrl in text output: code=%d out=%s", textCode, textOut)
 	}
+}
 
-	// Navigation-only OPDS2 root emits operator note on stderr for --json while keeping stdout valid feeds.json.
+func assertProbeFormatsAndErrors(t *testing.T, run cliRunFunc) {
+	t.Helper()
 	code, outStr, errStr := run("probe", "--json", "https://cdn.example/opds2-navonly.json")
 	if code != 0 || !strings.Contains(errStr, "0 EPUB acquisition links") || !strings.Contains(outStr, `"feeds"`) {
 		t.Fatalf("navonly --json mismatch: code=%d out=%s err=%s", code, outStr, errStr)
@@ -152,7 +167,6 @@ func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
 		t.Fatalf("expected note in --report-json for navonly root: %s", outStr)
 	}
 
-	// Gutenberg OPDS & Atom/RSS detection via --json.
 	code, outStr, _ = run("probe", "--json", "https://www.gutenberg.org/ebooks/search.opds/")
 	if code != 0 || !strings.Contains(outStr, `"gutenberg-opds"`) {
 		t.Fatalf("expected gutenberg-opds detection, got code=%d out=%s", code, outStr)
@@ -162,7 +176,6 @@ func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
 		t.Fatalf("expected atom-rss detection, got code=%d out=%s", code, outStr)
 	}
 
-	// Unsupported HTML returns exit 1; --json leaves stdout empty and writes error to stderr, --report-json writes error field.
 	code, outStr, errStr = run("probe", "--json", "https://files.example/bad.html")
 	if code != 1 || outStr != "" || errStr == "" {
 		t.Fatalf("expected exit 1 empty stdout + stderr for --json bad.html, got code=%d out=%q err=%q", code, outStr, errStr)
@@ -171,8 +184,10 @@ func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
 	if code != 1 || !strings.Contains(outStr, `"error"`) {
 		t.Fatalf("expected exit 1 with error field on --report-json bad.html, got code=%d out=%s", code, outStr)
 	}
+}
 
-	// validate-feeds offline + --live.
+func assertValidateFeedsCLI(t *testing.T, run cliRunFunc) {
+	t.Helper()
 	validPath := filepath.Join(t.TempDir(), "feeds.json")
 	validJSON := `{"feeds":[{"id":"cat","title":"Cat","format":"opds2","feedUrl":"https://edge.example/redirect-start","allowedHosts":["edge.example","cdn.example","dl.example"]}]}`
 	if err := os.WriteFile(validPath, []byte(validJSON), 0o600); err != nil {
@@ -185,7 +200,6 @@ func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
 		t.Fatalf("live validate-feeds failed: code=%d out=%s", code, outStr)
 	}
 
-	// Missing allowedHost during --live check fails with exit 1.
 	badLivePath := filepath.Join(t.TempDir(), "bad-live.json")
 	badLiveJSON := `{"feeds":[{"id":"cat","title":"Cat","format":"opds2","feedUrl":"https://edge.example/redirect-start","allowedHosts":["edge.example"]}]}`
 	if err := os.WriteFile(badLivePath, []byte(badLiveJSON), 0o600); err != nil {
@@ -196,41 +210,51 @@ func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
 	}
 }
 
-func TestAddFeedCommandWorkflowsAndGuards(t *testing.T) {
+func TestProbeCLIFormatsRedirectsNotesAndExitCodes(t *testing.T) {
+	srv := newProbeCLITestServer(t)
+	run := makeCLIRunner(srv)
+
+	assertProbeUsageErrors(t, run)
+	assertProbeReportAndDirectFeeds(t, run)
+	assertProbeFormatsAndErrors(t, run)
+	assertValidateFeedsCLI(t, run)
+}
+
+func newAddFeedTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/redirect-start":
-			http.Redirect(w, r, "https://cdn.example/opds2-root.json", http.StatusFound)
-		case "/opds2-root.json":
-			w.Header().Set("Content-Type", "application/opds+json")
-			mustWriteTestHTTP(t, w, `{"metadata":{"title":"Catalog Main"},"navigation":[{"title":"All","href":"/all.json","type":"application/opds+json"}]}`)
-		case "/opds2-mirror.json":
-			w.Header().Set("Content-Type", "application/opds+json")
-			mustWriteTestHTTP(t, w, `{"metadata":{"title":"Catalog Main"},"navigation":[{"title":"All","href":"/all.json","type":"application/opds+json"}]}`)
-		case "/feed.xml":
-			w.Header().Set("Content-Type", "application/atom+xml")
-			mustWriteTestHTTP(t, w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Books</title><entry><id>u1</id><title>A1</title><link rel="enclosure" type="application/epub+zip" href="https://files.example/1.epub"/></entry></feed>`)
-		case "/feed2.xml":
-			w.Header().Set("Content-Type", "application/atom+xml")
-			mustWriteTestHTTP(t, w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Two</title><entry><id>u2</id><title>A2</title><link rel="enclosure" type="application/epub+zip" href="https://files.example/2.epub"/></entry></feed>`)
-		case "/bad":
-			http.Error(w, "nope", http.StatusNotFound)
-		default:
-			http.NotFound(w, r)
-		}
+		serveAddFeedFixture(t, w, r)
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv
+}
 
-	run := func(args ...string) (int, string, string) {
-		var outBuf, errBuf bytes.Buffer
-		r := cliRunner{stdout: &outBuf, stderr: &errBuf, rt: &rewriteProbeRT{srv: srv}}
-		code := r.execute(context.Background(), args)
-		return code, outBuf.String(), errBuf.String()
+func serveAddFeedFixture(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	switch r.URL.Path {
+	case "/redirect-start":
+		http.Redirect(w, r, "https://cdn.example/opds2-root.json", http.StatusFound)
+	case "/opds2-root.json":
+		w.Header().Set("Content-Type", "application/opds+json")
+		mustWriteTestHTTP(t, w, `{"metadata":{"title":"Catalog Main"},"navigation":[{"title":"All","href":"/all.json","type":"application/opds+json"}]}`)
+	case "/opds2-mirror.json":
+		w.Header().Set("Content-Type", "application/opds+json")
+		mustWriteTestHTTP(t, w, `{"metadata":{"title":"Catalog Main"},"navigation":[{"title":"All","href":"/all.json","type":"application/opds+json"}]}`)
+	case "/feed.xml":
+		w.Header().Set("Content-Type", "application/atom+xml")
+		mustWriteTestHTTP(t, w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Books</title><entry><id>u1</id><title>A1</title><link rel="enclosure" type="application/epub+zip" href="https://files.example/1.epub"/></entry></feed>`)
+	case "/feed2.xml":
+		w.Header().Set("Content-Type", "application/atom+xml")
+		mustWriteTestHTTP(t, w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Two</title><entry><id>u2</id><title>A2</title><link rel="enclosure" type="application/epub+zip" href="https://files.example/2.epub"/></entry></feed>`)
+	case "/bad":
+		http.Error(w, "nope", http.StatusNotFound)
+	default:
+		http.NotFound(w, r)
 	}
+}
 
-	target := filepath.Join(t.TempDir(), "feeds.json")
-
-	// 1. Creating a brand-new feeds.json file succeeds and produces valid 0644 config passing validate-feeds --live.
+func assertAddFeedMutations(t *testing.T, run cliRunFunc, target string) {
+	t.Helper()
 	code, outStr, errStr := run("add-feed", "https://edge.example/redirect-start", target)
 	if code != 0 || !strings.Contains(outStr, `Added feed "catalog-main"`) || !strings.Contains(outStr, "Note:") {
 		t.Fatalf("add-feed create failed: code=%d out=%s err=%s", code, outStr, errStr)
@@ -240,25 +264,24 @@ func TestAddFeedCommandWorkflowsAndGuards(t *testing.T) {
 		t.Fatalf("expected 0644 permissions on created feeds.json: err=%v info=%v", err, info)
 	}
 
-	// 2. Duplicate final feedUrl is rejected cleanly without altering existing feeds.
 	if code, _, errStr := run("add-feed", "https://edge.example/redirect-start", target); code != 1 || !strings.Contains(errStr, "already configured") {
 		t.Fatalf("expected duplicate feedUrl rejection, got code=%d err=%s", code, errStr)
 	}
 
-	// 3. Auto-derived ID collision with different URL disambiguates cleanly with -2.
 	if code, outStr, errStr := run("add-feed", "https://cdn.example/opds2-mirror.json", target); code != 0 || !strings.Contains(outStr, `"catalog-main-2"`) {
 		t.Fatalf("expected -2 ID disambiguation, got code=%d out=%s err=%s", code, outStr, errStr)
 	}
 
-	// 4. Explicit --id and --title overrides work, and duplicate explicit --id fails cleanly.
 	if code, outStr, errStr := run("add-feed", "--id", "atom_books", "--title=Custom Atom", "https://files.example/feed.xml", target); code != 0 || !strings.Contains(outStr, `"atom_books"`) {
 		t.Fatalf("expected --id/--title override add-feed, got code=%d out=%s err=%s", code, outStr, errStr)
 	}
 	if code, _, errStr := run("add-feed", "--id=catalog-main", "https://files.example/feed2.xml", target); code != 1 || !strings.Contains(errStr, "already exists") {
 		t.Fatalf("expected duplicate explicit --id rejection, got code=%d err=%s", code, errStr)
 	}
+}
 
-	// 5. Probe failure leaves existing feeds.json intact, and full file passes validate-feeds --live.
+func assertAddFeedProbeFailureAndValidate(t *testing.T, run cliRunFunc, target string) {
+	t.Helper()
 	beforeFail, err := os.ReadFile(target)
 	if err != nil {
 		t.Fatalf("read feeds.json: %v", err)
@@ -278,4 +301,13 @@ func TestAddFeedCommandWorkflowsAndGuards(t *testing.T) {
 	if vCode, vOut, vErr := run("validate-feeds", "--live", target); vCode != 0 {
 		t.Fatalf("final validate-feeds --live failed: code=%d out=%s err=%s", vCode, vOut, vErr)
 	}
+}
+
+func TestAddFeedCommandWorkflowsAndGuards(t *testing.T) {
+	srv := newAddFeedTestServer(t)
+	run := makeCLIRunner(srv)
+	target := filepath.Join(t.TempDir(), "feeds.json")
+
+	assertAddFeedMutations(t, run, target)
+	assertAddFeedProbeFailureAndValidate(t, run, target)
 }

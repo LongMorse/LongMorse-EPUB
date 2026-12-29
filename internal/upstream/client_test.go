@@ -129,58 +129,52 @@ func mustCreateTempEPUB(t *testing.T, pattern string) *os.File {
 	return f
 }
 
-func TestRedirectsHeaders304AndPayloadChecks(t *testing.T) {
-	var hops int
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/redirect-3":
-			http.Redirect(w, r, "https://allowed.example/redirect-2", http.StatusFound)
-		case "/redirect-2":
-			http.Redirect(w, r, "https://allowed.example/redirect-1", http.StatusFound)
-		case "/redirect-1":
-			http.Redirect(w, r, "https://allowed.example/feed-ok", http.StatusFound)
-		case "/redirect-4":
-			http.Redirect(w, r, "https://allowed.example/redirect-3", http.StatusFound)
-		case "/redirect-evil":
-			http.Redirect(w, r, "https://evil.example/payload", http.StatusFound)
-		case "/feed-ok":
-			if got := r.Header.Get("If-None-Match"); got == `"v1"` {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("ETag", `"v2"`)
-			mustWriteTestBody(t, w, []byte("<feed/>"))
-		case "/feed-huge":
-			mustWriteTestBody(t, w, bytes.Repeat([]byte("a"), int(MaxFeedBytes)+10))
-		case "/book.epub.noimages":
-			http.Redirect(w, r, "https://allowed.example/pg1.epub", http.StatusFound)
-		case "/pg1.epub":
-			hops++
-			w.Header().Set("Content-Type", "application/epub+zip")
-			mustWriteTestBody(t, w, []byte("PK\x03\x04epub-bytes"))
-		case "/html-interstitial":
-			w.Header().Set("Content-Type", "text/html")
-			mustWriteTestBody(t, w, []byte("<!DOCTYPE html><html>Download started</html>"))
-		case "/epub-huge-cl":
-			w.Header().Set("Content-Length", strconv.FormatInt(MaxEPUBBytes+1, 10))
-			w.WriteHeader(http.StatusOK)
-		case "/missing":
-			http.NotFound(w, r)
-		case "/slow":
-			time.Sleep(150 * time.Millisecond)
-			mustWriteTestBody(t, w, []byte("<feed/>"))
-		default:
-			http.NotFound(w, r)
+func serveRedirectPayloadFixture(t *testing.T, w http.ResponseWriter, r *http.Request, hops *int) {
+	t.Helper()
+	switch r.URL.Path {
+	case "/redirect-3":
+		http.Redirect(w, r, "https://allowed.example/redirect-2", http.StatusFound)
+	case "/redirect-2":
+		http.Redirect(w, r, "https://allowed.example/redirect-1", http.StatusFound)
+	case "/redirect-1":
+		http.Redirect(w, r, "https://allowed.example/feed-ok", http.StatusFound)
+	case "/redirect-4":
+		http.Redirect(w, r, "https://allowed.example/redirect-3", http.StatusFound)
+	case "/redirect-evil":
+		http.Redirect(w, r, "https://evil.example/payload", http.StatusFound)
+	case "/feed-ok":
+		if got := r.Header.Get("If-None-Match"); got == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
 		}
-	}))
-	defer srv.Close()
+		w.Header().Set("ETag", `"v2"`)
+		mustWriteTestBody(t, w, []byte("<feed/>"))
+	case "/feed-huge":
+		mustWriteTestBody(t, w, bytes.Repeat([]byte("a"), int(MaxFeedBytes)+10))
+	case "/book.epub.noimages":
+		http.Redirect(w, r, "https://allowed.example/pg1.epub", http.StatusFound)
+	case "/pg1.epub":
+		*hops++
+		w.Header().Set("Content-Type", "application/epub+zip")
+		mustWriteTestBody(t, w, []byte("PK\x03\x04epub-bytes"))
+	case "/html-interstitial":
+		w.Header().Set("Content-Type", "text/html")
+		mustWriteTestBody(t, w, []byte("<!DOCTYPE html><html>Download started</html>"))
+	case "/epub-huge-cl":
+		w.Header().Set("Content-Length", strconv.FormatInt(MaxEPUBBytes+1, 10))
+		w.WriteHeader(http.StatusOK)
+	case "/missing":
+		http.NotFound(w, r)
+	case "/slow":
+		time.Sleep(150 * time.Millisecond)
+		mustWriteTestBody(t, w, []byte("<feed/>"))
+	default:
+		http.NotFound(w, r)
+	}
+}
 
-	rt := &hostRewriteRoundTripper{tlsSrv: srv}
-	client := NewTestClient(rt, Options{})
-	allowed := map[string]struct{}{"allowed.example": {}}
-	ctx := context.Background()
-
-	// <= 3 redirects succeed; 4th redirect fails.
+func assertRedirectAndFeedChecks(t *testing.T, ctx context.Context, client *Client, allowed map[string]struct{}) {
+	t.Helper()
 	res3, err := client.FetchFeed(ctx, "https://allowed.example/redirect-3", allowed, ConditionalHeaders{})
 	if err != nil || string(res3.Body) != "<feed/>" {
 		t.Fatalf("3 redirects failed: res=%+v err=%v", res3, err)
@@ -192,18 +186,18 @@ func TestRedirectsHeaders304AndPayloadChecks(t *testing.T) {
 		t.Fatalf("expected ErrRedirectBlocked on cross-host redirect, got %v", err)
 	}
 
-	// 304 preserves prior validators when response omits ETag/Last-Modified.
 	res304, err := client.FetchFeed(ctx, "https://allowed.example/feed-ok", allowed, ConditionalHeaders{ETag: `"v1"`, LastModified: "Mon, 01 Dec 2026 00:00:00 GMT"})
 	if err != nil || !res304.NotModified || res304.ETag != `"v1"` || res304.LastModified == "" {
 		t.Fatalf("unexpected 304 result: %+v err=%v", res304, err)
 	}
 
-	// > 4 MiB feed rejected.
 	if _, err := client.FetchFeed(ctx, "https://allowed.example/feed-huge", allowed, ConditionalHeaders{}); !errors.Is(err, ErrFeedTooLarge) {
 		t.Fatalf("expected ErrFeedTooLarge, got %v", err)
 	}
+}
 
-	// Valid EPUB redirect streams PK\x03\x04 cleanly into file.
+func assertEPUBFetchAndErrorChecks(t *testing.T, ctx context.Context, client *Client, allowed map[string]struct{}, hops *int) {
+	t.Helper()
 	tmpOK := mustCreateTempEPUB(t, "ok-*.epub")
 	epubRes, err := client.FetchEPUBToFile(ctx, "https://allowed.example/book.epub.noimages", allowed, tmpOK)
 	if err != nil || epubRes.SourceHost != "allowed.example" || epubRes.SizeBytes != int64(len("PK\x03\x04epub-bytes")) {
@@ -216,11 +210,10 @@ func TestRedirectsHeaders304AndPayloadChecks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)
 	}
-	if string(gotBytes) != "PK\x03\x04epub-bytes" || hops != 1 {
-		t.Fatalf("unexpected streamed EPUB: %q hops=%d", gotBytes, hops)
+	if string(gotBytes) != "PK\x03\x04epub-bytes" || *hops != 1 {
+		t.Fatalf("unexpected streamed EPUB: %q hops=%d", gotBytes, *hops)
 	}
 
-	// HTML body fails upfront magic check; oversized Content-Length fails fast; 404 returns ErrUpstreamNotFound; timeout maps IsTimeout.
 	tmpBad := mustCreateTempEPUB(t, "bad-*.epub")
 	if _, err := client.FetchEPUBToFile(ctx, "https://allowed.example/html-interstitial", allowed, tmpBad); !errors.Is(err, ErrInvalidEPUBPayload) {
 		t.Fatalf("expected ErrInvalidEPUBPayload, got %v", err)
@@ -239,25 +232,65 @@ func TestRedirectsHeaders304AndPayloadChecks(t *testing.T) {
 	}
 }
 
+func TestRedirectsHeaders304AndPayloadChecks(t *testing.T) {
+	var hops int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveRedirectPayloadFixture(t, w, r, &hops)
+	}))
+	defer srv.Close()
+
+	rt := &hostRewriteRoundTripper{tlsSrv: srv}
+	client := NewTestClient(rt, Options{})
+	allowed := map[string]struct{}{"allowed.example": {}}
+	ctx := context.Background()
+
+	assertRedirectAndFeedChecks(t, ctx, client, allowed)
+	assertEPUBFetchAndErrorChecks(t, ctx, client, allowed, &hops)
+}
+
+func serveOPDS2ClientFixture(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	switch r.URL.Path {
+	case "/opds2.json":
+		if got := r.Header.Get("Accept"); got != "application/opds+json, application/json;q=0.9" {
+			http.Error(w, "bad accept: "+got, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/opds+json; charset=utf-8")
+		mustWriteTestBody(t, w, []byte(`{"metadata":{"title":"Catalog"}}`))
+	case "/opds2-html":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		mustWriteTestBody(t, w, []byte("<html>interstitial</html>"))
+	case "/throttled":
+		w.Header().Set("Retry-After", "45")
+		w.WriteHeader(http.StatusTooManyRequests)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func assertBlockErrors(t *testing.T, ctx context.Context, client *Client, allowed map[string]struct{}) {
+	t.Helper()
+	_, err := client.FetchFeed(ctx, "http://allowed.example/opds2.json", allowed, ConditionalHeaders{})
+	var be *BlockError
+	if !errors.As(err, &be) || be.Stage != StagePreFetch || be.Reason != ReasonDisallowedScheme || !errors.Is(err, ErrDisallowedURL) {
+		t.Fatalf("unexpected scheme BlockError: %+v err=%v", be, err)
+	}
+
+	_, err = client.FetchFeed(ctx, "https://evil.example/opds2.json", allowed, ConditionalHeaders{})
+	if !errors.As(err, &be) || be.Stage != StagePreFetch || be.Reason != ReasonHostNotAllowed || be.TargetHost != "evil.example" {
+		t.Fatalf("unexpected host BlockError: %+v err=%v", be, err)
+	}
+
+	dialErr := ssrfDialControl("tcp", "127.0.0.1:443", nil)
+	if !errors.As(dialErr, &be) || be.Stage != StageDial || be.Reason != ReasonBlockedIP || be.BlockedIPClass != "loopback" || !errors.Is(dialErr, ErrBlockedAddress) {
+		t.Fatalf("unexpected dial BlockError: %+v err=%v", be, dialErr)
+	}
+}
+
 func TestOPDS2AcceptFinalURLRetryAfterAndBlockError(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/opds2.json":
-			if got := r.Header.Get("Accept"); got != "application/opds+json, application/json;q=0.9" {
-				http.Error(w, "bad accept: "+got, http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/opds+json; charset=utf-8")
-			mustWriteTestBody(t, w, []byte(`{"metadata":{"title":"Catalog"}}`))
-		case "/opds2-html":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			mustWriteTestBody(t, w, []byte("<html>interstitial</html>"))
-		case "/throttled":
-			w.Header().Set("Retry-After", "45")
-			w.WriteHeader(http.StatusTooManyRequests)
-		default:
-			http.NotFound(w, r)
-		}
+		serveOPDS2ClientFixture(t, w, r)
 	}))
 	defer srv.Close()
 
@@ -284,19 +317,5 @@ func TestOPDS2AcceptFinalURLRetryAfterAndBlockError(t *testing.T) {
 		t.Fatalf("unexpected UpstreamError: %+v err=%v", ue, err)
 	}
 
-	_, err = client.FetchFeed(ctx, "http://allowed.example/opds2.json", allowed, ConditionalHeaders{})
-	var be *BlockError
-	if !errors.As(err, &be) || be.Stage != StagePreFetch || be.Reason != ReasonDisallowedScheme || !errors.Is(err, ErrDisallowedURL) {
-		t.Fatalf("unexpected scheme BlockError: %+v err=%v", be, err)
-	}
-
-	_, err = client.FetchFeed(ctx, "https://evil.example/opds2.json", allowed, ConditionalHeaders{})
-	if !errors.As(err, &be) || be.Stage != StagePreFetch || be.Reason != ReasonHostNotAllowed || be.TargetHost != "evil.example" {
-		t.Fatalf("unexpected host BlockError: %+v err=%v", be, err)
-	}
-
-	dialErr := ssrfDialControl("tcp", "127.0.0.1:443", nil)
-	if !errors.As(dialErr, &be) || be.Stage != StageDial || be.Reason != ReasonBlockedIP || be.BlockedIPClass != "loopback" || !errors.Is(dialErr, ErrBlockedAddress) {
-		t.Fatalf("unexpected dial BlockError: %+v err=%v", be, dialErr)
-	}
+	assertBlockErrors(t, ctx, client, allowed)
 }

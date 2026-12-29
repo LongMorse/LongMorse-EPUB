@@ -10,99 +10,108 @@ import (
 	"time"
 )
 
+func assertDefaultConfig(t *testing.T) {
+	t.Helper()
+	cfg, err := LoadFromLookup(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.ListenAddr != ":8083" || cfg.EnableFeeds || !cfg.HasGutenbergSearch ||
+		cfg.CacheDir != "/cache" || cfg.FeedFreshTTL != time.Hour ||
+		cfg.FeedMinRefreshInterval != 60*time.Second ||
+		cfg.CacheMaxBytes != 512*1024*1024 || cfg.FeedUpstreamTimeout != 7*time.Second ||
+		cfg.ContentUpstreamTimeout != 20*time.Second || len(cfg.Feeds) != 2 ||
+		cfg.FeedMaxConcurrency != 2 || cfg.FeedGlobalMaxHour != 300 ||
+		cfg.FeedGlobalRatePerMin != 30 || cfg.FeedGlobalRateBurst != 15 ||
+		cfg.UserRatePerMin != 6 || cfg.UserRateBurst != 8 ||
+		cfg.AnonMaxHour != 60 || cfg.AnonRatePerMin != 6 || cfg.AnonRateBurst != 6 {
+		t.Fatalf("unexpected default config: %+v", cfg)
+	}
+}
+
+func assertCustomConfig(t *testing.T) {
+	t.Helper()
+	env := map[string]string{
+		"EPUB_LISTEN_ADDR":               "127.0.0.1:18083",
+		"EPUB_ENABLE_FEEDS":              " TRUE ",
+		"EPUB_CACHE_MAX_BYTES":           "1GiB",
+		"EPUB_CACHE_INACTIVE_TTL":        "90d",
+		"EPUB_FEED_FRESH_TTL":            "30m",
+		"EPUB_FEED_MIN_REFRESH_INTERVAL": "90s",
+		"EPUB_FEED_UPSTREAM_TIMEOUT":     "8s",
+		"EPUB_CONTENT_UPSTREAM_TIMEOUT":  "25s",
+	}
+	cfg, err := LoadFromLookup(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.EnableFeeds || cfg.CacheMaxBytes != 1024*1024*1024 ||
+		cfg.CacheInactiveTTL != 90*24*time.Hour || cfg.FeedFreshTTL != 30*time.Minute {
+		t.Fatalf("unexpected custom config: %+v", cfg)
+	}
+}
+
+func assertOffAndZeroCacheSettings(t *testing.T) {
+	t.Helper()
+	env := map[string]string{
+		"EPUB_CACHE_MAX_BYTES":    "off",
+		"EPUB_CACHE_INACTIVE_TTL": "never",
+	}
+	cfg, err := LoadFromLookup(func(k string) string { return env[k] })
+	if err != nil || cfg.CacheMaxBytes != 0 || cfg.CacheInactiveTTL != 0 {
+		t.Fatalf("expected off/never -> 0, got %+v err=%v", cfg, err)
+	}
+
+	for _, key := range []string{"EPUB_CACHE_MAX_BYTES", "EPUB_CACHE_INACTIVE_TTL", "EPUB_FEED_FRESH_TTL"} {
+		_, err := LoadFromLookup(func(k string) string {
+			if k == key {
+				return "0"
+			}
+			return ""
+		})
+		if err == nil {
+			t.Fatalf("expected error for %s=0", key)
+		}
+	}
+}
+
+func assertInvalidEnvSettings(t *testing.T) {
+	t.Helper()
+	badCases := []struct {
+		key string
+		val string
+	}{
+		{"EPUB_ENABLE_FEEDS", "1"},
+		{"EPUB_ENABLE_FEEDS", "maybe"},
+		{"EPUB_LISTEN_ADDR", "8083"},
+		{"EPUB_LISTEN_ADDR", ":0"},
+		{"EPUB_LISTEN_ADDR", ":65536"},
+		{"EPUB_FEED_UPSTREAM_TIMEOUT", "10s"},
+		{"EPUB_CONTENT_UPSTREAM_TIMEOUT", "30s"},
+		{"EPUB_FEED_FRESH_TTL", "off"},
+		{"EPUB_FEED_FRESH_TTL", "10s"},
+		{"EPUB_FEED_MIN_REFRESH_INTERVAL", "5s"},
+		{"EPUB_CACHE_MAX_BYTES", "512KiB"},
+		{"EPUB_USER_RATE_LIMIT_BURST", "0"},
+	}
+	for _, tc := range badCases {
+		_, err := LoadFromLookup(func(k string) string {
+			if k == tc.key {
+				return tc.val
+			}
+			return ""
+		})
+		if err == nil {
+			t.Fatalf("expected error for %s=%q", tc.key, tc.val)
+		}
+	}
+}
+
 func TestLoadFromLookup(t *testing.T) {
-	t.Run("defaults succeed", func(t *testing.T) {
-		cfg, err := LoadFromLookup(func(string) string { return "" })
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.ListenAddr != ":8083" || cfg.EnableFeeds || !cfg.HasGutenbergSearch ||
-			cfg.CacheDir != "/cache" || cfg.FeedFreshTTL != time.Hour ||
-			cfg.FeedMinRefreshInterval != 60*time.Second ||
-			cfg.CacheMaxBytes != 512*1024*1024 || cfg.FeedUpstreamTimeout != 7*time.Second ||
-			cfg.ContentUpstreamTimeout != 20*time.Second || len(cfg.Feeds) != 2 ||
-			cfg.FeedMaxConcurrency != 2 || cfg.FeedGlobalMaxHour != 300 ||
-			cfg.FeedGlobalRatePerMin != 30 || cfg.FeedGlobalRateBurst != 15 ||
-			cfg.UserRatePerMin != 6 || cfg.UserRateBurst != 8 ||
-			cfg.AnonMaxHour != 60 || cfg.AnonRatePerMin != 6 || cfg.AnonRateBurst != 6 {
-			t.Fatalf("unexpected default config: %+v", cfg)
-		}
-	})
-
-	t.Run("explicit true and custom sizes succeed", func(t *testing.T) {
-		env := map[string]string{
-			"EPUB_LISTEN_ADDR":               "127.0.0.1:18083",
-			"EPUB_ENABLE_FEEDS":              " TRUE ",
-			"EPUB_CACHE_MAX_BYTES":           "1GiB",
-			"EPUB_CACHE_INACTIVE_TTL":        "90d",
-			"EPUB_FEED_FRESH_TTL":            "30m",
-			"EPUB_FEED_MIN_REFRESH_INTERVAL": "90s",
-			"EPUB_FEED_UPSTREAM_TIMEOUT":     "8s",
-			"EPUB_CONTENT_UPSTREAM_TIMEOUT":  "25s",
-		}
-		cfg, err := LoadFromLookup(func(k string) string { return env[k] })
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !cfg.EnableFeeds || cfg.CacheMaxBytes != 1024*1024*1024 ||
-			cfg.CacheInactiveTTL != 90*24*time.Hour || cfg.FeedFreshTTL != 30*time.Minute {
-			t.Fatalf("unexpected custom config: %+v", cfg)
-		}
-	})
-
-	t.Run("off cache settings supported while numeric zero rejected", func(t *testing.T) {
-		env := map[string]string{
-			"EPUB_CACHE_MAX_BYTES":    "off",
-			"EPUB_CACHE_INACTIVE_TTL": "never",
-		}
-		cfg, err := LoadFromLookup(func(k string) string { return env[k] })
-		if err != nil || cfg.CacheMaxBytes != 0 || cfg.CacheInactiveTTL != 0 {
-			t.Fatalf("expected off/never -> 0, got %+v err=%v", cfg, err)
-		}
-
-		for _, key := range []string{"EPUB_CACHE_MAX_BYTES", "EPUB_CACHE_INACTIVE_TTL", "EPUB_FEED_FRESH_TTL"} {
-			_, err := LoadFromLookup(func(k string) string {
-				if k == key {
-					return "0"
-				}
-				return ""
-			})
-			if err == nil {
-				t.Fatalf("expected error for %s=0", key)
-			}
-		}
-	})
-
-	t.Run("rejects invalid booleans, listen addresses, and timeout bounds", func(t *testing.T) {
-		badCases := []struct {
-			key string
-			val string
-		}{
-			{"EPUB_ENABLE_FEEDS", "1"},
-			{"EPUB_ENABLE_FEEDS", "maybe"},
-			{"EPUB_LISTEN_ADDR", "8083"},
-			{"EPUB_LISTEN_ADDR", ":0"},
-			{"EPUB_LISTEN_ADDR", ":65536"},
-			{"EPUB_FEED_UPSTREAM_TIMEOUT", "10s"},
-			{"EPUB_CONTENT_UPSTREAM_TIMEOUT", "30s"},
-			{"EPUB_FEED_FRESH_TTL", "off"},
-			{"EPUB_FEED_FRESH_TTL", "10s"},
-			{"EPUB_FEED_MIN_REFRESH_INTERVAL", "5s"},
-			{"EPUB_CACHE_MAX_BYTES", "512KiB"},
-			{"EPUB_USER_RATE_LIMIT_BURST", "0"},
-		}
-		for _, tc := range badCases {
-			_, err := LoadFromLookup(func(k string) string {
-				if k == tc.key {
-					return tc.val
-				}
-				return ""
-			})
-			if err == nil {
-				t.Fatalf("expected error for %s=%q", tc.key, tc.val)
-			}
-		}
-	})
+	t.Run("defaults succeed", assertDefaultConfig)
+	t.Run("explicit true and custom sizes succeed", assertCustomConfig)
+	t.Run("off cache settings supported while numeric zero rejected", assertOffAndZeroCacheSettings)
+	t.Run("rejects invalid booleans, listen addresses, and timeout bounds", assertInvalidEnvSettings)
 }
 
 func TestLoadFeedsFileValidation(t *testing.T) {
