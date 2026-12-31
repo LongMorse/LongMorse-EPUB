@@ -16,11 +16,13 @@ func assertDefaultConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.ListenAddr != ":8083" || cfg.EnableFeeds || !cfg.HasGutenbergSearch ||
+	if cfg.ListenAddr != ":8083" || cfg.EnableFeeds || cfg.HasGutenbergSearch ||
 		cfg.CacheDir != "/cache" || cfg.FeedFreshTTL != time.Hour ||
 		cfg.FeedMinRefreshInterval != 60*time.Second ||
 		cfg.CacheMaxBytes != 512*1024*1024 || cfg.FeedUpstreamTimeout != 7*time.Second ||
-		cfg.ContentUpstreamTimeout != 20*time.Second || len(cfg.Feeds) != 2 ||
+		cfg.ContentUpstreamTimeout != 20*time.Second || len(cfg.Feeds) != 1 ||
+		cfg.Feeds[0].ID != "gutenberg-opds2" || cfg.Feeds[0].Format != FormatOPDS2 ||
+		cfg.Feeds[0].FeedURL != "https://www.gutenberg.org/opds/" ||
 		cfg.FeedMaxConcurrency != 2 || cfg.FeedGlobalMaxHour != 300 ||
 		cfg.FeedGlobalRatePerMin != 30 || cfg.FeedGlobalRateBurst != 15 ||
 		cfg.UserRatePerMin != 6 || cfg.UserRateBurst != 8 ||

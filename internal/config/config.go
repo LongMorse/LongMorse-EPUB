@@ -93,21 +93,14 @@ type Config struct {
 	ContentMaxConcurrency   int
 }
 
-// DefaultFeeds returns the built-in Project Gutenberg public feed defaults.
+// DefaultFeeds returns the built-in Project Gutenberg public OPDS 2.0 feed default.
 func DefaultFeeds() []FeedConfig {
 	raw := []FeedConfig{
 		{
-			ID:           "gutenberg-popular",
-			Title:        "Project Gutenberg — Popular",
-			Format:       FormatGutenbergOPDS,
-			FeedURL:      "https://www.gutenberg.org/ebooks/search.opds/?sort_order=downloads",
-			AllowedHosts: []string{gutenbergHost},
-		},
-		{
-			ID:           "gutenberg-latest",
-			Title:        "Project Gutenberg — Latest",
-			Format:       FormatGutenbergOPDS,
-			FeedURL:      "https://www.gutenberg.org/ebooks/search.opds/?sort_order=release_date",
+			ID:           "gutenberg-opds2",
+			Title:        "Project Gutenberg",
+			Format:       FormatOPDS2,
+			FeedURL:      "https://www.gutenberg.org/opds/",
 			AllowedHosts: []string{gutenbergHost},
 		},
 	}
